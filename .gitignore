@@ -19,3 +19,6 @@ windows/src-tauri/python/
 # 本地交接/经验文档，不提交
 HANDOFF.md
 CLAUDE.md
+
+# Local API credentials
+.env.local
