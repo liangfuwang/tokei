@@ -1,4 +1,15 @@
 /* Tokei · Français。key 是中文原文，见 Tokei/Sources/Tokei/L10n.swift。 */
+
+/* OpenCode Go quota */
+"OpenCode Go / Go Plus 额度" = "Quota OpenCode Go / Go Plus";
+"OpenCode Go / Go Plus 额度查询" = "Consulter le quota OpenCode Go / Go Plus";
+"开启后自动使用 OpenCode 的登录态或已配置的 Go 密钥查询额度。" = "Une fois activée, la consultation utilise votre session OpenCode ou une clé Go déjà configurée dans OpenCode.";
+"请打开已登录的 OpenCode。" = "Ouvrez OpenCode et vérifiez que vous êtes connecté.";
+"OpenCode Go 密钥验证失败。请检查 OpenCode 中配置的 Go 密钥。" = "La clé OpenCode Go n’a pas pu être vérifiée. Vérifiez la clé Go configurée dans OpenCode.";
+"此密钥无权查询 OpenCode Go 额度。请检查密钥权限和 Go 或 Go Plus 订阅状态。" = "Cette clé ne permet pas de consulter le quota OpenCode Go. Vérifiez les autorisations de la clé et l’état de votre abonnement Go ou Go Plus.";
+"暂时无法查询 OpenCode Go 额度。" = "Le quota OpenCode Go est temporairement indisponible.";
+"重置于 %@" = "Réinit. le %@";
+
 /* 法、日、韩缺的词条会回退英文；新增界面文案至少补上英文（tests/test_localization.py 会检查）。 */
 
 " · %@ 台设备已合并" = " · %@ appareils fusionnés";
@@ -591,3 +602,4 @@
 "Gemini / Antigravity 的今日用量包含 Gemini CLI；本周期为 Antigravity 各周额度池的本机用量合计。" = "La journée inclut Gemini CLI. Le cycle en cours additionne l’utilisation locale des pools de quota hebdomadaires actifs d’Antigravity.";
 "托盘显示" = "Affichage de la zone de notification";
 "Windows 通过托盘悬停提示展示所选数据。" = "Windows affiche les données sélectionnées dans l’infobulle de la zone de notification.";
+"Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。" = "Le cache de quota Devin a expiré. Ouvrez l’application Devin pour l’actualiser.";

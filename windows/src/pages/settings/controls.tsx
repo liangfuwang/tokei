@@ -80,14 +80,16 @@ export function ActionButton({
   title,
   onClick,
   disabled = false,
+  expanded,
 }: {
   icon: string;
   title: string;
   onClick: () => void;
   disabled?: boolean;
+  expanded?: boolean;
 }) {
   return (
-    <button className="st-action" onClick={onClick} disabled={disabled}>
+    <button className="st-action" onClick={onClick} disabled={disabled} aria-expanded={expanded}>
       <SIcon name={icon} size={fs(9)} />
       <span style={{ fontSize: fs(10), fontWeight: 500 }}>{title}</span>
     </button>
@@ -292,12 +294,14 @@ export function ProviderField({
   value,
   onChange,
   secure = false,
+  disabled = false,
 }: {
   label: string;
   placeholder: string;
   value: string;
   onChange: (value: string) => void;
   secure?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -305,6 +309,7 @@ export function ProviderField({
       <input
         className="st-input"
         type={secure ? "password" : "text"}
+        disabled={disabled}
         value={value}
         placeholder={placeholder}
         aria-label={label}

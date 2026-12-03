@@ -1193,6 +1193,7 @@ struct GrokBotUsageFetch: Codable {
 
 struct ProviderQuotaStat: Codable {
     var available = false
+    var status: String?
     var plan: String?
     var account: String?
     var windows: [ProviderQuotaWindow] = []
@@ -1220,6 +1221,7 @@ struct ProviderQuotaStat: Codable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         available = (try? c.decodeIfPresent(Bool.self, forKey: .available)) ?? false
+        status = try? c.decodeIfPresent(String.self, forKey: .status)
         plan = try? c.decodeIfPresent(String.self, forKey: .plan)
         account = try? c.decodeIfPresent(String.self, forKey: .account)
         windows = (try? c.decodeIfPresent([ProviderQuotaWindow].self, forKey: .windows)) ?? []
@@ -1229,6 +1231,23 @@ struct ProviderQuotaStat: Codable {
         source = try? c.decodeIfPresent(String.self, forKey: .source)
         updated = try? c.decodeIfPresent(Int.self, forKey: .updated)
         stale = (try? c.decodeIfPresent(Bool.self, forKey: .stale)) ?? false
+    }
+}
+
+struct OpenCodeStat: Codable {
+    var ranges: TokenUsageRanges
+    var quota: ProviderQuotaStat?
+
+    private enum QuotaKeys: String, CodingKey { case available, status }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ranges = try c.decode(TokenUsageRanges.self, forKey: .ranges)
+        // An empty quota represents a disabled query. An explicit failure still has a quota section.
+        if let keys = try? c.nestedContainer(keyedBy: QuotaKeys.self, forKey: .quota),
+           keys.contains(.available) || keys.contains(.status) {
+            quota = try c.decode(ProviderQuotaStat.self, forKey: .quota)
+        }
     }
 }
 
@@ -1541,7 +1560,7 @@ struct Usage: Codable {
     @Boxed var workbuddyAI: TokenUsageStat
     @Boxed var codebuddy: TokenUsageStat
     @Boxed var deepseekHarness: TokenUsageStat
-    @Boxed var opencode: TokenUsageStat
+    @Boxed var opencode: OpenCodeStat
     @Boxed var qwencode: TokenUsageStat
     @Boxed var qwenwork: QwenWorkQuota
     @Boxed var kimicode: KimiCodeStat
@@ -1592,7 +1611,7 @@ struct Usage: Codable {
         workbuddyAI = try c.decodeIfPresent(TokenUsageStat.self, forKey: .workbuddyAI) ?? TokenUsageStat(ranges: .empty)
         codebuddy = try c.decodeIfPresent(TokenUsageStat.self, forKey: .codebuddy) ?? TokenUsageStat(ranges: .empty)
         deepseekHarness = try c.decodeIfPresent(TokenUsageStat.self, forKey: .deepseekHarness) ?? TokenUsageStat(ranges: .empty)
-        opencode = try c.decode(TokenUsageStat.self, forKey: .opencode)
+        opencode = try c.decode(OpenCodeStat.self, forKey: .opencode)
         qwencode = try c.decodeIfPresent(TokenUsageStat.self, forKey: .qwencode) ?? TokenUsageStat(ranges: .empty)
         qwenwork = (try? c.decodeIfPresent(QwenWorkQuota.self, forKey: .qwenwork)) ?? QwenWorkQuota()
         kimicode = try c.decodeIfPresent(KimiCodeStat.self, forKey: .kimicode) ?? KimiCodeStat(ranges: .empty)

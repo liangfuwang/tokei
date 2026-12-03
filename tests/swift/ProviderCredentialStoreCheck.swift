@@ -44,6 +44,19 @@ struct ProviderCredentialStoreCheck {
                        "deleted item is still readable for " + provider.rawValue)
         }
 
+        setenv("TOKEI_OPENCODE_GO_QUOTA", "1", 1)
+        let config = ProviderCredentialStore.providerConfigURL
+        for (setting, expected) in [
+            ("{}", false), (#"{"opencode_go_quota_enabled":false}"#, false),
+            (#"{"opencode_go_quota_enabled":1}"#, false), (#"{"opencode_go_quota_enabled":true}"#, true),
+        ] {
+            try Data(setting.utf8).write(to: config, options: .atomic)
+            try expect(ProviderCredentialStore.openCodeGoQuotaEnabled == expected,
+                       "Go lookup requires explicit consent in the app config")
+            try expect(ProviderCredentialStore.environmentOverrides().isEmpty,
+                       "Go lookup should not export an override")
+        }
+
         print("provider credential keychain checks passed")
     }
 }

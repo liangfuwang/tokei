@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=20
+# TOKEI_COLLECTOR_REVISION=27
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -13,6 +13,7 @@
 # 不读取或解密账号凭据 (config qwenwork_quota_enabled 或 TOKEI_QWENWORK_QUOTA=1)。
 # Cursor / Zed / Sub2API / z.ai 额度默认关闭；开启卡片后才复用本机登录态或 Keychain
 # API Key 查询对应官方/自托管接口。Antigravity 额度只探测已运行的 127.0.0.1 服务。
+# OpenCode Go 额度默认关闭；开启后复用本机 OpenCode 服务或 Go API Key 查询官方额度。
 # 价格目录与 OpenAI 官方公开价格默认在后台每天核对；不上传本地模型、日志或凭据。
 #   Claude Code: ~/.claude/projects/<proj>/<session>.jsonl  (assistant 行 message.usage,增量)
 #   Codex:       ~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl[.zst] (token_count 事件,含额度;
@@ -78,8 +79,9 @@ _PROVIDER_KEY_NAMES = ("SUB2API_API_KEY", "Z_AI_API_KEY", "TOKEI_MINIMAX_API_KEY
 
 
 def _read_provider_keys_from_stdin():
-    if not (_IS_LINUX and os.environ.get("TOKEI_HOST") == "tauri"
-            and os.environ.pop("TOKEI_PROVIDER_KEYS_STDIN", None) == "1"):
+    host = os.environ.get("TOKEI_HOST")
+    supported_host = _IS_LINUX and host == "tauri"
+    if not supported_host or os.environ.pop("TOKEI_PROVIDER_KEYS_STDIN", None) != "1":
         return {}
     try:
         data = sys.stdin.buffer.read(64 * 1024 + 1)
@@ -247,8 +249,11 @@ def _qoder_ide_db_path():
 
 
 HERMES_DB = os.path.join(HOME, ".hermes", "state.db")
+_OPENCODE_XDG_ROOT = os.environ.get("XDG_DATA_HOME", "")
+if not os.path.isabs(_OPENCODE_XDG_ROOT):
+    _OPENCODE_XDG_ROOT = os.path.join(HOME, ".local", "share")
 OPENCODE_DATA_DIR = os.path.expanduser(os.environ.get(
-    "OPENCODE_DATA_DIR", os.path.join(HOME, ".local", "share", "opencode")))
+    "OPENCODE_DATA_DIR", os.path.join(_OPENCODE_XDG_ROOT, "opencode")))
 OPENCODE_DIR = os.path.join(OPENCODE_DATA_DIR, "storage", "message")
 OPENCODE_DB = os.path.join(OPENCODE_DATA_DIR, "opencode.db")
 OPENCODE_DATA_DIRS = _path_candidates(
@@ -7448,6 +7453,7 @@ _PROVIDER_QUOTA_ENV = {
     "antigravity": "TOKEI_ANTIGRAVITY_QUOTA",
     "devin": "TOKEI_DEVIN_QUOTA",
     "minimax": "TOKEI_MINIMAX_QUOTA",
+    "opencode_go": "TOKEI_OPENCODE_GO_QUOTA",
 }
 
 
@@ -7459,8 +7465,8 @@ def _provider_quota_enabled(provider):
     if env == "1":
         return True
     default = provider in ("antigravity", "devin")
-    if provider == "claude_cli":
-        return _tokei_config().get("claude_cli_quota_enabled") is True
+    if provider in ("claude_cli", "opencode_go"):
+        return _tokei_config().get(f"{provider}_quota_enabled") is True
     return bool(_tokei_config().get(f"{provider}_quota_enabled", default))
 
 
@@ -7691,7 +7697,7 @@ def _latest_cached_provider_quota(provider, max_age=None, now_epoch=None, stale=
     return out
 
 
-def _save_provider_quota_cache(provider, marker, quota, fetched_at=None):
+def _save_provider_quota_cache(provider, marker, quota, fetched_at=None, *, cache_unavailable=False):
     usage = quota.get("usage") if isinstance(quota, dict) else None
     usage_ranges = usage.get("ranges") if isinstance(usage, dict) else None
     has_usage = isinstance(usage_ranges, dict) and any(
@@ -7701,7 +7707,7 @@ def _save_provider_quota_cache(provider, marker, quota, fetched_at=None):
         )
         for row in usage_ranges.values()
     )
-    if not isinstance(quota, dict) or (not quota.get("available") and not has_usage):
+    if not isinstance(quota, dict) or not (quota.get("available") or has_usage or cache_unavailable):
         return
     with _PROVIDER_QUOTA_CACHE_LOCK:
         root = _load_json(PROVIDER_QUOTA_CACHE, {})
@@ -7765,7 +7771,7 @@ def _save_provider_quota_attempt(provider, marker, attempted_at=None, result="fa
 
 def _provider_json_request(url, *, headers=None, method="GET", body=None, timeout=5,
                            max_bytes=_PROVIDER_QUOTA_MAX_RESPONSE_BYTES,
-                           allow_insecure_loopback_tls=False):
+                           allow_insecure_loopback_tls=False, include_http_status=False):
     import ipaddress
     import ssl
     import urllib.error
@@ -7802,17 +7808,21 @@ def _provider_json_request(url, *, headers=None, method="GET", body=None, timeou
     opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(request, timeout=timeout) as response:
+            status = response.status if include_http_status else None
             data = response.read(max_bytes + 1)
     except urllib.error.HTTPError as error:
-        status = error.code
-        error.close()
-        raise RuntimeError(f"HTTP {status}") from error
+        with error:
+            if not include_http_status:
+                raise RuntimeError(f"HTTP {error.code}") from error
+            status = error.code
+            data = error.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError("provider response too large")
     try:
-        return json.loads(data.decode("utf-8"))
+        payload = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as error:
         raise ValueError("provider response was not valid JSON") from error
+    return (status, payload) if include_http_status else payload
 
 
 # ----- Cursor -----
@@ -8264,7 +8274,8 @@ def _grok_bot_helper_path():
 _GROK_BOT_HELPER_PENDING = object()
 _GROK_BOT_HELPER_WAIT = 8
 _GROK_BOT_HELPER_MAX_RUNTIME = 600
-_GROK_BOT_HELPER_MAX_BYTES = 16 * 1024 * 1024
+# The helper can return up to 100,000 sanitized events on the initial backfill.
+_GROK_BOT_HELPER_MAX_BYTES = 64 * 1024 * 1024
 
 
 def _grok_bot_native_marker():
@@ -8357,8 +8368,14 @@ def _grok_bot_helper_take_result(marker):
         os.remove(result_path)
     except OSError:
         pass
-    if not isinstance(state, dict) or state.get("marker") != marker \
-            or len(raw) > _GROK_BOT_HELPER_MAX_BYTES:
+    if not isinstance(state, dict) or state.get("marker") != marker:
+        return None
+    if len(raw) > _GROK_BOT_HELPER_MAX_BYTES:
+        # A smaller request can still deliver recent usage when the initial backfill is too large.
+        today = date.today()
+        start = max(today - timedelta(days=1), date(today.year, 1, 1))
+        minimum_start = int(datetime.combine(start, datetime.min.time()).timestamp() * 1000)
+        _atomic_write_json(state_path, dict(state, done=True, minimum_start=minimum_start))
         return None
     _atomic_write_json(state_path, dict(state, done=True))
     try:
@@ -8530,6 +8547,13 @@ def _grok_bot_helper_start(marker):
         return True, False
     temporary = f"{result_path}.{os.getpid()}.tmp"
     since = _grok_bot_events_since()
+    minimum_start = state.get("minimum_start") if isinstance(state, dict) and state.get("marker") == marker else None
+    today = date.today()
+    year_start = int(datetime(today.year, 1, 1).timestamp() * 1000)
+    if isinstance(minimum_start, int) and year_start <= minimum_start <= int(_time.time() * 1000):
+        since = max(since or 0, minimum_start)
+    else:
+        minimum_start = None
     since_args = '--since "$3"' if since is not None else ""
     authorization_snapshot = None
     try:
@@ -8568,7 +8592,8 @@ def _grok_bot_helper_start(marker):
             except OSError:
                 pass
         return False, False
-    _atomic_write_json(state_path, {"pid": process.pid, "started": int(_time.time()), "marker": marker})
+    _atomic_write_json(state_path, {"pid": process.pid, "started": int(_time.time()),
+                                   "marker": marker, "minimum_start": minimum_start})
     return True, True
 
 
@@ -10307,8 +10332,10 @@ def _normalize_devin_plan(plan, launched_at, now=None, accounts=1):
     """
     now = int(now if now is not None else datetime.now().timestamp())
     launched = int(launched_at.timestamp()) if launched_at is not None else None
-    if launched is None or launched > now or now - launched > _DEVIN_SNAPSHOT_MAX_AGE:
+    if launched is None or launched > now:
         return {}
+    if now - launched > _DEVIN_SNAPSHOT_MAX_AGE:
+        return {"status": "cache_expired", "source": "devin-app-cache", "updated": launched}
 
     windows = []
     # Devin 自己同时给出两个百分比和两个重置时刻，所以 used = 100 - remaining，
@@ -10385,7 +10412,9 @@ def fetch_devin_quota():
 
 
 def scan_devin_quota():
-    return fetch_devin_quota() if _provider_quota_enabled("devin") else {}
+    if not _provider_quota_enabled("devin"):
+        return {}
+    return fetch_devin_quota() or {"status": "desktop_cache_missing"}
 
 
 # ---------- MiniMax Token Plan（用户自愿填写的 Key，联网查询）----------
@@ -10550,7 +10579,325 @@ def scan_minimax_quota():
     return fetch_minimax_quota() if _provider_quota_enabled("minimax") else {}
 
 
-def scan_provider_quotas(errors=None):
+# ----- OpenCode Go -----
+
+_OPENCODE_GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
+_OPENCODE_GO_MAX_RESPONSE_BYTES = 64 * 1024
+_OPENCODE_GO_CONSOLE_SERVERS = {"https://opencode.ai/console", "https://console.opencode.ai"}
+_OPENCODE_GO_METERS = (
+    ("rolling", "opencode-go-5h", "5 小时", 5 * 60),
+    ("weekly", "opencode-go-weekly", "周", 7 * 24 * 60),
+    ("monthly", "opencode-go-monthly", "月", None),
+)
+
+
+def _opencode_go_account_key(value, key_type):
+    if not isinstance(value, dict) or value.get("type") != key_type:
+        return None
+    key = value.get("key")
+    return key.strip() if isinstance(key, str) and key.strip() else None
+
+
+def _opencode_go_auth_db_path(data_dirs):
+    db_override = os.environ.get("OPENCODE_DB")
+    if db_override == ":memory:":
+        return None
+    if db_override:
+        return _first_existing_file([os.path.join(data_dirs[0], db_override)])
+    return next(iter(_opencode_db_paths()), None)
+
+
+def _opencode_go_local_key():
+    """Return None for a missing Go entry and an empty string for an unreadable one."""
+    data_dirs = _opencode_data_dirs()
+    if os.environ.get("OPENCODE_DB") == ":memory:":
+        return None
+    db_path = _opencode_go_auth_db_path(data_dirs)
+    if db_path:
+        from contextlib import closing
+
+        try:
+            # A busy credential DB must not be reopened as immutable, which can read an old key.
+            with closing(sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.1)) as connection:
+                credential_table = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'credential'"
+                ).fetchone()
+                if credential_table:
+                    # V2 owns credential updates. Don't revive a removed key from legacy auth.json.
+                    row = connection.execute(
+                        "SELECT value FROM credential WHERE integration_id = ? "
+                        "ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+                        ("opencode-go",),
+                    ).fetchone()
+                    if row is not None:
+                        return _opencode_go_account_key(json.loads(row[0]), "key") or ""
+                    return None
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            return ""
+
+    auth_path = _first_existing_file(os.path.join(root, "auth.json") for root in data_dirs)
+    if not auth_path:
+        return None
+    auth = _load_json(auth_path, None)
+    if not isinstance(auth, dict):
+        return ""
+    if "opencode-go" in auth:
+        return _opencode_go_account_key(auth["opencode-go"], "api") or ""
+    return None
+
+
+def _opencode_go_key():
+    local_key = _opencode_go_local_key()
+    if local_key is not None:
+        return local_key
+    # OpenCode's provider catalog also uses OPENCODE_API_KEY for opencode-go.
+    return (os.environ.get("OPENCODE_GO_API_KEY", "").strip()
+            or os.environ.get("OPENCODE_API_KEY", "").strip() or None)
+
+
+def _opencode_go_console_account():
+    """Read only account-selection metadata. OpenCode handles OAuth itself."""
+    from contextlib import closing
+
+    db = _opencode_go_auth_db_path(_opencode_data_dirs())
+    if not db:
+        return None
+    try:
+        with closing(sqlite3.connect(_sqlite_ro_uri(db), uri=True, timeout=0.1)) as connection:
+            row = connection.execute(
+                "SELECT id, json_extract(value, '$.type'),"
+                " json_extract(value, '$.metadata.server'), json_extract(value, '$.metadata.orgID')"
+                " FROM credential WHERE integration_id = 'opencode' AND active = 1"
+                " ORDER BY time_updated DESC, id DESC LIMIT 1"
+            ).fetchone()
+    except (OSError, sqlite3.Error):
+        return None
+    if row is None:
+        return None
+    account, kind, server, workspace = row
+    if not isinstance(account, str) or not account or kind not in ("oauth", "key") \
+            or not isinstance(workspace, str) or not workspace:
+        return None
+    if server is not None and (not isinstance(server, str)
+                               or server.rstrip("/") not in _OPENCODE_GO_CONSOLE_SERVERS):
+        return None
+    return account, workspace
+
+
+def _opencode_go_service():
+    """Read OpenCode's registration for an existing private loopback service."""
+    import stat
+    from urllib.parse import urlsplit
+
+    state_dir = os.environ.get("XDG_STATE_HOME", "")
+    if not os.path.isabs(state_dir):
+        state_dir = os.path.join(HOME, ".local", "state")
+    path = os.path.join(state_dir, "opencode", "service.json")
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags), "rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                return None
+            data = file.read(16 * 1024 + 1)
+        if len(data) > 16 * 1024:
+            return None
+        service = json.loads(data)
+        if not isinstance(service, dict) or not isinstance(service.get("url"), str):
+            return None
+        address = urlsplit(service["url"])
+        port = address.port
+    except (OSError, ValueError, RecursionError):
+        return None
+    if address.scheme != "http" or address.hostname not in ("127.0.0.1", "::1", "localhost") \
+            or not port or address.path not in ("", "/") or address.username is not None \
+            or address.query or address.fragment:
+        return None
+    if type(service.get("pid")) is not int or service["pid"] <= 0:
+        return None
+    if not all(isinstance(service.get(name), str) and service[name]
+               for name in ("id", "version", "password")):
+        return None
+    host = "[::1]" if address.hostname == "::1" else "127.0.0.1"
+    service["url"] = f"http://{host}:{port}"
+    return service
+
+
+def _opencode_go_console_windows(payload, workspace):
+    data = payload.get("data") if isinstance(payload, dict) else None
+    active_workspace = data.get("workspace") if isinstance(data, dict) else None
+    if not isinstance(active_workspace, dict) or active_workspace.get("id") != workspace:
+        return []
+    meters = data.get("go")
+    windows = []
+    if isinstance(meters, dict):
+        for name, window_id, title, window_minutes in _OPENCODE_GO_METERS:
+            meter = meters.get(name)
+            if not isinstance(meter, dict):
+                continue
+            percent = meter.get("percent")
+            reset = meter.get("resetsAt")
+            if type(percent) in (int, float) and 0 <= percent <= 100 \
+                    and type(reset) in (int, float) and 1e12 <= reset < 253_402_300_800_000:
+                windows.append(_provider_window(window_id, title, percent, reset, window_minutes))
+    return windows
+
+
+def _scan_opencode_go_console_quota():
+    """Query the supported local API without launching OpenCode or reading its OAuth token."""
+    import base64
+
+    service = _opencode_go_service()
+    if service is None:
+        return None
+    account = _opencode_go_console_account()
+    if account is None:
+        return None
+    account_id, workspace = account
+    provider = "opencode_go"
+    now = int(datetime.now().timestamp())
+    marker = _provider_credential_marker(provider, "console", service["id"], account_id, workspace)
+    cached = _cached_provider_quota(provider, marker, _PROVIDER_QUOTA_TTL, now_epoch=now)
+    if cached and all(window["reset"] > now for window in cached.get("windows", [])):
+        return cached
+
+    if not _provider_quota_recent_attempt_result(provider, marker, _PROVIDER_QUOTA_TTL, now_epoch=now):
+        url = service["url"]
+        # Match the already-running service before requesting account data.
+        try:
+            auth = base64.b64encode(f"opencode:{service['password']}".encode("utf-8")).decode("ascii")
+            headers = {"Authorization": "Basic " + auth}
+            info = _provider_json_request(url + "/api/info", headers=headers, timeout=0.5, max_bytes=16 * 1024)
+            if isinstance(info, dict) and info.get("pid") == service["pid"] and info.get("version") == service["version"]:
+                payload = _provider_json_request(
+                    url + "/api/experimental/usage/limits", headers=headers, timeout=4,
+                    max_bytes=_OPENCODE_GO_MAX_RESPONSE_BYTES)
+                windows = _opencode_go_console_windows(payload, workspace)
+                if windows:
+                    quota = {"available": True, "windows": windows, "source": provider, "updated": now}
+                    _save_provider_quota_cache(provider, marker, quota, fetched_at=now)
+                    return quota
+        except Exception:
+            pass
+        _save_provider_quota_attempt(provider, marker, attempted_at=now)
+
+    fallback = _cached_provider_quota(provider, marker, _PROVIDER_QUOTA_FALLBACK_TTL, now_epoch=now, stale=True)
+    return fallback or {"available": False, "status": "unavailable"}
+
+
+def _opencode_go_usage_request(key):
+    # OpenCode documents curl for this endpoint. Cloudflare can block urllib before auth (#167).
+    # Forward only curl's documented HTTPS proxy and certificate settings.
+    network_env = {
+        "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY",
+        "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    }
+    env = {name: value for name, value in os.environ.items() if name in network_env}
+    paths = ("/usr/bin/curl", "/bin/curl")
+    if _IS_WINDOWS:
+        import ctypes
+
+        paths = ()
+        system_dir = ctypes.create_unicode_buffer(260)
+        length = ctypes.windll.kernel32.GetSystemDirectoryW(system_dir, len(system_dir))
+        if 0 < length < len(system_dir):
+            paths = (os.path.join(system_dir.value, "curl.exe"),)
+            env["SystemRoot"] = os.path.dirname(system_dir.value)
+    curl = _first_existing_file(paths)
+    authorization = f"Bearer {key}"
+    if curl is None:
+        return _provider_json_request(
+            _OPENCODE_GO_USAGE_URL, headers={"Authorization": authorization},
+            max_bytes=_OPENCODE_GO_MAX_RESPONSE_BYTES, include_http_status=True)
+
+    max_bytes = str(_OPENCODE_GO_MAX_RESPONSE_BYTES)
+    # -q skips curlrc. The header goes through stdin and redirects are disabled.
+    # The rate and time limits bound output even with older curl and chunked responses.
+    result = subprocess.run(
+        [curl, "-q", "--silent", "--proto", "=https", "--max-time", "5",
+         "--max-filesize", max_bytes, "--limit-rate", max_bytes, "--header", "@-",
+         "--header", "Accept: application/json", "--write-out", r"\n%{http_code}",
+         "--url", _OPENCODE_GO_USAGE_URL],
+        input=f"Authorization: {authorization}\n".encode("ascii"),
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=6, env=env, **_NO_WINDOW,
+    )
+    body, _, status = result.stdout.rpartition(b"\n")
+    if result.returncode or not re.fullmatch(rb"[1-5][0-9]{2}", status) \
+            or len(body) > _OPENCODE_GO_MAX_RESPONSE_BYTES:
+        raise ValueError("OpenCode Go request failed")
+    return int(status), json.loads(body.decode("utf-8"))
+
+
+def _normalize_opencode_go_quota(payload, updated):
+    meters = payload.get("usage") if isinstance(payload, dict) else None
+    windows = []
+    if isinstance(meters, dict):
+        for name, window_id, title, window_minutes in _OPENCODE_GO_METERS:
+            meter = meters.get(name)
+            if not isinstance(meter, dict):
+                continue
+            percent = meter.get("percent")
+            reset = parse_ts(meter.get("resetsAt"))
+            if type(percent) is int and 0 <= percent <= 100 and reset and reset.tzinfo:
+                reset_epoch = int(reset.timestamp())
+                if reset_epoch > 0:
+                    windows.append(_provider_window(window_id, title, percent, reset_epoch, window_minutes))
+    return {"available": bool(windows), "windows": windows, "source": "opencode_go", "updated": updated}
+
+
+def scan_opencode_go_quota():
+    provider = "opencode_go"
+    if not _provider_quota_enabled(provider):
+        return {}
+    key = _opencode_go_key()
+    if key is None:
+        return _scan_opencode_go_console_quota() or {"available": False, "status": "missing_key"}
+    if key == "":
+        return {"available": False, "status": "unavailable"}
+    if not re.fullmatch(r"[\x21-\x7e]+", key):
+        return {"available": False, "status": "invalid_key"}
+
+    now = int(datetime.now().timestamp())
+    # Refresh cached rejections from collectors that classified every 403 as no_subscription.
+    marker = _provider_credential_marker(provider, key, "usage-v2")
+    cached = _cached_provider_quota(provider, marker, _PROVIDER_QUOTA_TTL, now_epoch=now)
+    if cached and all(window["reset"] > now for window in cached.get("windows", [])):
+        return cached
+
+    if not _provider_quota_recent_attempt_result(provider, marker, _PROVIDER_QUOTA_TTL, now_epoch=now):
+        try:
+            http_status, payload = _opencode_go_usage_request(key)
+        except Exception:
+            pass
+        else:
+            status = None
+            if http_status == 401:
+                status = "invalid_key"
+            elif http_status == 403 and isinstance(payload, dict) and payload.get("type") == "error":
+                error = payload.get("error")
+                if isinstance(error, dict) and error.get("type") == "EntitlementError":
+                    status = "no_subscription"
+            elif http_status == 200:
+                quota = _normalize_opencode_go_quota(payload, now)
+                if quota["available"]:
+                    _save_provider_quota_cache(provider, marker, quota, fetched_at=now)
+                    return quota
+            if status:
+                quota = {"available": False, "status": status}
+                _save_provider_quota_cache(provider, marker, quota, fetched_at=now, cache_unavailable=True)
+                return quota
+        _save_provider_quota_attempt(provider, marker, attempted_at=now)
+
+    fallback = _cached_provider_quota(provider, marker, _PROVIDER_QUOTA_FALLBACK_TTL, now_epoch=now, stale=True)
+    if fallback and fallback.get("available"):
+        return fallback
+    return {"available": False, "status": "unavailable"}
+
+
+def scan_provider_quotas(errors=None, *, opencode_go_quota=False):
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     all_scans = {
@@ -10560,10 +10907,11 @@ def scan_provider_quotas(errors=None):
         "antigravity": scan_antigravity_quota,
         "devin": scan_devin_quota,
         "minimax": scan_minimax_quota,
+        "opencode_go": scan_opencode_go_quota,
     }
     result = {name: {} for name in (*all_scans, "cursor", "grok_bot")}
     scans = {name: scan for name, scan in all_scans.items()
-             if _provider_quota_enabled(name)}
+             if (name != "opencode_go" or opencode_go_quota) and _provider_quota_enabled(name)}
     cursor_enabled = _provider_quota_enabled("cursor")
     grok_bot_enabled = _provider_quota_enabled("grok_bot")
     if cursor_enabled or grok_bot_enabled:
@@ -14565,11 +14913,15 @@ def scan_deepseek_harness(bounds, cache):
 # 4：数据库里的每一步附上计时（首字延迟、生成时间）。
 # 6：TTFT 改存细分桶直方图，取中位数。
 _OPENCODE_COST_CACHE_VERSION = 6
+_OPENCODE_PERF_CACHE_VERSION = 1
+
+
+def _opencode_data_dirs():
+    return _path_candidates("TOKEI_OPENCODE_DATA_DIR", OPENCODE_DATA_DIR, *OPENCODE_DATA_DIRS)
 
 
 def _opencode_db_paths():
-    data_dirs = _path_candidates(
-        "TOKEI_OPENCODE_DATA_DIR", OPENCODE_DATA_DIR, *OPENCODE_DATA_DIRS)
+    data_dirs = _opencode_data_dirs()
     direct = [OPENCODE_DB] + [os.path.join(root, "opencode.db") for root in data_dirs]
     database = _first_existing_file(direct)
     if database:
@@ -14587,8 +14939,7 @@ def _opencode_db_paths():
 
 
 def _opencode_json_dirs():
-    data_dirs = _path_candidates(
-        "TOKEI_OPENCODE_DATA_DIR", OPENCODE_DATA_DIR, *OPENCODE_DATA_DIRS)
+    data_dirs = _opencode_data_dirs()
     defaults = [OPENCODE_DIR] + [os.path.join(root, "storage", "message") for root in data_dirs]
     return _existing_dirs(_path_candidates("TOKEI_OPENCODE_DIR", *defaults))
 
@@ -14721,6 +15072,17 @@ def _opencode_step_timing(connection, tables):
     return timing
 
 
+def _opencode_stream_timing(message, generated_tokens):
+    """Use V2's provider stream timestamps, which end before tool settlement."""
+    clock = message.get("time")
+    if not isinstance(clock, dict) or message.get("error"):
+        return None
+    start, first, end = (clock.get(name) for name in ("created", "firstToken", "streamed"))
+    if all(type(value) in (int, float) for value in (start, first, end)) and 0 < start <= first < end:
+        return (end - first) / 1000, (first - start) / 1000, generated_tokens
+    return None
+
+
 def _scan_opencode_database(path, estimate_missing_cost=False):
     import sqlite3
 
@@ -14762,10 +15124,10 @@ def _scan_opencode_database(path, estimate_missing_cost=False):
                 message_ids.add(str(message_id))
             day_key = day.pop("date")
             target = days.setdefault(day_key, _empty_token_day())
-            for gen, ttft, tokens in step_timing.get(message_id, ()):
-                _perf_add(target.setdefault("perf", {}),
-                          message.get("modelID") or (message.get("model") or {}).get("id"),
-                          tokens, gen, ttft)
+            sample = _opencode_stream_timing(message, day["out"] + day["reason"])
+            samples = (sample,) if sample is not None else step_timing.get(message_id, ())
+            for gen, ttft, tokens in samples:
+                _perf_add(target.setdefault("perf", {}), message.get("modelID"), tokens, gen, ttft)
             _add_token_usage(target, day["in"], day["out"], day["cr"], day["cw"],
                              day["reason"], day["cost"], cost_cny=day.get("cost_cny", 0))
             for model, usage in day["models"].items():
@@ -14821,7 +15183,8 @@ def scan_opencode(bounds, cache):
         signature = _sqlite_signature(db_path)
         entry = fc.get(cache_key)
         if (not entry or entry.get("sig") != signature
-                or entry.get("cost_version") != _OPENCODE_COST_CACHE_VERSION):
+                or entry.get("cost_version") != _OPENCODE_COST_CACHE_VERSION
+                or entry.get("perf_version") != _OPENCODE_PERF_CACHE_VERSION):
             try:
                 days, message_ids = _scan_opencode_database(
                     db_path, estimate_missing_cost=True)
@@ -14833,6 +15196,7 @@ def scan_opencode(bounds, cache):
                 "message_ids": message_ids,
                 "source": "sqlite",
                 "cost_version": _OPENCODE_COST_CACHE_VERSION,
+                "perf_version": _OPENCODE_PERF_CACHE_VERSION,
             }
             fc[cache_key] = entry
             changed = True
@@ -15031,17 +15395,49 @@ def scan_zcode(bounds, cache):
 # 否则被高水位规则记下的旧数（例如兄弟节点翻倍那版）会一直压住修正后的值。
 # 同一个常量也用作扫描缓存的版本，两边一起失效。
 # 4：附上每次回复的计时（首字延迟、生成时间）。
-# 6：TTFT 改存细分桶直方图，取中位数。
-_DEVIN_COST_VERSION = 6
+# 7：识别 Devin 的推理档位，按准确的基础模型计价。
+_DEVIN_COST_VERSION = 7
+_DEVIN_SESSION_RECHECK_SECONDS = 15 * 60
+_DEVIN_EFFORT_SUFFIX = re.compile(r"-(?:minimal|low|medium|high|xhigh|max)$", re.IGNORECASE)
+
+
+def _devin_model_and_price(model):
+    if not model:
+        return "devin", None
+    identity = _model_identity_id(model)
+    if _exact_pricing_id(identity):
+        return identity, identity
+    effort = _DEVIN_EFFORT_SUFFIX.search(model)
+    if effort:
+        base = _exact_pricing_id(_model_identity_id(model[:effort.start()]))
+        if base:
+            return base + effort.group().lower(), base
+    return model, None
+
+
+def _devin_price_id(model):
+    return _devin_model_and_price(model)[1]
+
+
+def _format_devin_models(models):
+    rows = _format_token_models(models, price_model=_devin_price_id)
+    for row in rows:
+        model = row["model_id"]
+        base = _devin_price_id(model)
+        if base:
+            effort = model[len(base) + 1:] if model.startswith(base + "-") else ""
+            row["name"] = f"{nice_model(base)} · {effort}" if effort else nice_model(base)
+        else:
+            row["name"] = model
+        row["pref"] = None
+    return rows
 
 
 def _devin_cli_db_path():
     return _first_existing_file(DEVIN_CLI_DB_PATHS)
 
 
-def _scan_devin_cli_database(path):
-    import sqlite3
-
+def _devin_days_from_rows(rows, session_models, session_projects):
     def number(value):
         try:
             return max(int(value or 0), 0)
@@ -15051,139 +15447,200 @@ def _scan_devin_cli_database(path):
     days = {}
     sessions = {}
     seen = set()
-    connection = _sqlite_open_readonly(path, timeout=1)
-    try:
-        connection.execute("PRAGMA query_only=ON")
-        tables = {row[0] for row in connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
-        if "message_nodes" not in tables:
-            return {}
-
-        # 会话表给出模型兜底（generation_model 缺失时用会话声明的模型）
-        # 与项目路径（working_directory），后者让 Devin 参与项目足迹与回顾页。
-        session_models, session_projects = {}, {}
-        if "sessions" in tables:
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}
-            if "id" in columns:
-                directory = "working_directory" if "working_directory" in columns else "NULL"
-                model_col = "model" if "model" in columns else "NULL"
-                try:
-                    for session_id, model, workdir in connection.execute(
-                            f"SELECT id, {model_col}, {directory} FROM sessions"):
-                        if isinstance(model, str) and model.strip():
-                            session_models[session_id] = model.strip()
-                        if isinstance(workdir, str) and _is_abs_project_path(workdir):
-                            session_projects[session_id] = workdir
-                except sqlite3.Error:
-                    pass
-
-        # node_id 只在合并键的兜底分支里用到，老版本没有这一列也能读。
-        columns = {row[1] for row in connection.execute(
-            "PRAGMA table_info(message_nodes)")}
-        if not {"session_id", "chat_message", "created_at"} <= columns:
-            return {}
-        node = "node_id" if "node_id" in columns else "rowid"
-        rows = connection.execute(f"""
-            SELECT session_id, {node}, chat_message, created_at
-            FROM message_nodes
-            ORDER BY created_at ASC, {node} ASC
-        """)
-        for session_id, node_id, message, created_at in rows:
-            if isinstance(message, (bytes, bytearray)):
-                try:
-                    message = bytes(message).decode("utf-8")
-                except UnicodeDecodeError:
-                    continue
+    resolved_models = {}
+    for session_id, node_id, message, created_at in rows:
+        if isinstance(message, (bytes, bytearray)):
             try:
-                root = json.loads(message)
-            except (TypeError, ValueError):
+                message = bytes(message).decode("utf-8")
+            except UnicodeDecodeError:
                 continue
-            if not isinstance(root, dict):
-                continue
-            metadata = root.get("metadata")
-            if not isinstance(metadata, dict):
-                continue
-            metrics = metadata.get("metrics")
-            if not isinstance(metrics, dict):
-                continue
+        try:
+            root = json.loads(message)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(root, dict):
+            continue
+        metadata = root.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        metrics = metadata.get("metrics")
+        if not isinstance(metrics, dict):
+            continue
 
-            input_total = number(metrics.get("input_tokens"))
-            output_total = number(metrics.get("output_tokens"))
-            cache_read = number(metrics.get("cache_read_tokens"))
-            cache_write = number(metrics.get("cache_creation_tokens"))
-            if input_total + output_total + cache_read + cache_write <= 0:
-                continue
+        input_total = number(metrics.get("input_tokens"))
+        output_total = number(metrics.get("output_tokens"))
+        cache_read = number(metrics.get("cache_read_tokens"))
+        cache_write = number(metrics.get("cache_creation_tokens"))
+        if input_total + output_total + cache_read + cache_write <= 0:
+            continue
 
-            # 时刻优先取消息自己的 created_at（ISO 字符串，微秒精度，是这次回复
-            # 真正的时间）；行上的 created_at 只精确到秒，作兜底。缺时间戳的
-            # 消息跳过，不拿文件修改时间顶替。
-            stamp_source = metadata.get("created_at")
-            stamp = _provider_epoch(stamp_source)
-            if stamp is None:
-                stamp_source = None
-                stamp = _provider_epoch(created_at)
-            if stamp is None or stamp <= 0:
-                continue
-            try:
-                created = datetime.fromtimestamp(stamp).astimezone()
-            except (OSError, OverflowError, ValueError):
-                continue
+        # 时刻优先取消息自己的 created_at（ISO 字符串，微秒精度，是这次回复
+        # 真正的时间）；行上的 created_at 只精确到秒，作兜底。缺时间戳的
+        # 消息跳过，不拿文件修改时间顶替。
+        stamp_source = metadata.get("created_at")
+        stamp = _provider_epoch(stamp_source)
+        if stamp is None:
+            stamp_source = None
+            stamp = _provider_epoch(created_at)
+        if stamp is None or stamp <= 0:
+            continue
+        try:
+            created = datetime.fromtimestamp(stamp).astimezone()
+        except (OSError, OverflowError, ValueError):
+            continue
 
-            model = metadata.get("generation_model")
-            model = model.strip() if isinstance(model, str) and model.strip() else None
-            model = model or session_models.get(session_id)
+        model = metadata.get("generation_model")
+        model = model.strip() if isinstance(model, str) and model.strip() else None
+        model = model or session_models.get(session_id)
 
-            # message_nodes 是一片森林：同一次回复会被写进共用一个 parent 的
-            # 两个兄弟节点，metrics 与 metadata.created_at 完全一致。照单全收
-            # 会把用量翻一倍（实测如此），所以同一会话里「同一微秒时刻 + 同一
-            # 组 metrics + 同一模型」只计一次。两次不同的调用不会既同时刻又
-            # 同用量；而没有微秒落款可比时退回按节点计，宁可不合并也不丢数。
-            key = (session_id, stamp_source if stamp_source is not None else node_id,
-                   model, input_total, output_total, cache_read, cache_write)
-            if key in seen:
-                continue
-            seen.add(key)
+        # message_nodes 是一片森林：同一次回复会被写进共用一个 parent 的
+        # 两个兄弟节点，metrics 与 metadata.created_at 完全一致。照单全收
+        # 会把用量翻一倍（实测如此），所以同一会话里「同一微秒时刻 + 同一
+        # 组 metrics + 同一模型」只计一次。两次不同的调用不会既同时刻又
+        # 同用量；而没有微秒落款可比时退回按节点计，宁可不合并也不丢数。
+        key = (session_id, stamp_source if stamp_source is not None else node_id,
+               model, input_total, output_total, cache_read, cache_write)
+        if key in seen:
+            continue
+        seen.add(key)
 
-            display_model = (_known_id_or_raw(model) or model) if model else "devin"
-            cost = 0.0
-            price_id = _pricing_id(model) if model else None
-            if price_id:
-                price = _raw_price(price_id)
-                cost = (input_total / 1e6 * price["in"]
-                        + output_total / 1e6 * price["out"]
-                        + cache_read / 1e6 * price["cache_read"]
-                        + cache_write / 1e6 * price["cache_write"])
+        if model not in resolved_models:
+            resolved_models[model] = _devin_model_and_price(model)
+        display_model, price_id = resolved_models[model]
+        cost = 0.0
+        if price_id:
+            price = _raw_price(price_id)
+            cost = (input_total / 1e6 * price["in"]
+                    + output_total / 1e6 * price["out"]
+                    + cache_read / 1e6 * price["cache_read"]
+                    + cache_write / 1e6 * price["cache_write"])
 
-            day_key = created.date().isoformat()
-            day = days.setdefault(day_key, _empty_token_day())
-            day["_cost_version"] = _DEVIN_COST_VERSION
-            _add_token_usage(day, input_total, output_total, cache_read, cache_write,
-                             0, cost, display_model)
-            # Devin 自己记了首字延迟和总耗时（tokens_per_sec 正是按这两个算的）
-            ttft_ms = metrics.get("ttft_ms")
-            total_ms = metrics.get("total_time_ms")
-            if isinstance(ttft_ms, (int, float)) and isinstance(total_ms, (int, float)):
-                _perf_add(day.setdefault("perf", {}), display_model, output_total,
-                          (total_ms - ttft_ms) / 1000, ttft_ms / 1000)
-            proj_path = session_projects.get(session_id)
-            if proj_path:
-                by_project = day.setdefault("projects", {})
-                bucket = by_project.setdefault(
-                    proj_path, {"tokens": 0, "cost": 0.0, "models": {}, "sessions": []})
-                total = input_total + output_total + cache_read + cache_write
-                bucket["tokens"] += total
-                bucket["cost"] += cost
-                bucket["models"][display_model] = \
-                    bucket["models"].get(display_model, 0) + total
-                if session_id not in bucket["sessions"]:
-                    bucket["sessions"].append(str(session_id))
-            day["hours"][created.hour] += input_total + output_total + cache_read + cache_write
-            sessions.setdefault(day_key, set()).add(str(session_id or "unknown"))
-    finally:
-        connection.close()
+        day_key = created.date().isoformat()
+        day = days.setdefault(day_key, _empty_token_day())
+        day["_cost_version"] = _DEVIN_COST_VERSION
+        _add_token_usage(day, input_total, output_total, cache_read, cache_write,
+                         0, cost, display_model)
+        # Devin 自己记了首字延迟和总耗时（tokens_per_sec 正是按这两个算的）
+        ttft_ms = metrics.get("ttft_ms")
+        total_ms = metrics.get("total_time_ms")
+        if isinstance(ttft_ms, (int, float)) and isinstance(total_ms, (int, float)):
+            _perf_add(day.setdefault("perf", {}), display_model, output_total,
+                      (total_ms - ttft_ms) / 1000, ttft_ms / 1000)
+        proj_path = session_projects.get(session_id)
+        if proj_path:
+            by_project = day.setdefault("projects", {})
+            bucket = by_project.setdefault(
+                proj_path, {"tokens": 0, "cost": 0.0, "models": {}, "sessions": []})
+            total = input_total + output_total + cache_read + cache_write
+            bucket["tokens"] += total
+            bucket["cost"] += cost
+            bucket["models"][display_model] = \
+                bucket["models"].get(display_model, 0) + total
+            if session_id not in bucket["sessions"]:
+                bucket["sessions"].append(str(session_id))
+        day["hours"][created.hour] += input_total + output_total + cache_read + cache_write
+        sessions.setdefault(day_key, set()).add(str(session_id or "unknown"))
     for day_key, session_ids in sessions.items():
         days[day_key]["sessions"] = sorted(session_ids)
     return days
+
+
+def _devin_merge_session_days(partitions):
+    days = {}
+    for part in partitions.values():
+        for key, day in part["days"].items():
+            merged = days.setdefault(key, _empty_token_day())
+            _merge_live_token_day(merged, day)
+            merged["_cost_version"] = _DEVIN_COST_VERSION
+            merged.setdefault("sessions", []).extend(day["sessions"])
+            for project, data in day.get("projects", {}).items():
+                project_stats = merged.setdefault("projects", {}).setdefault(
+                    project, {"tokens": 0, "cost": 0.0, "models": {}, "sessions": []})
+                project_stats["tokens"] += data["tokens"]
+                project_stats["cost"] += data["cost"]
+                project_stats["sessions"].extend(data["sessions"])
+                for model, tokens in data["models"].items():
+                    project_stats["models"][model] = project_stats["models"].get(model, 0) + tokens
+    return days
+
+
+def _scan_devin_cli_database(path, partitions=None):
+    import sqlite3
+
+    connection = _sqlite_open_readonly(path, timeout=1)
+    try:
+        connection.execute("PRAGMA query_only=ON")
+        # Session metadata, row counts and messages must use one SQLite snapshot.
+        connection.execute("BEGIN")
+        columns = {row[1]: row for row in connection.execute("PRAGMA table_info(message_nodes)")}
+        if not {"session_id", "chat_message", "created_at"} <= columns.keys():
+            if partitions is not None:
+                partitions.clear()
+            return {}
+
+        session_models, session_projects, session_activity = {}, {}, {}
+        session_columns = {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}
+        if "id" in session_columns:
+            directory = "working_directory" if "working_directory" in session_columns else "NULL"
+            model_col = "model" if "model" in session_columns else "NULL"
+            activity_col = "last_activity_at" if "last_activity_at" in session_columns else "NULL"
+            try:
+                for session_id, model, workdir, activity in connection.execute(
+                        f"SELECT id, {model_col}, {directory}, {activity_col} FROM sessions"):
+                    if isinstance(model, str) and model.strip():
+                        session_models[session_id] = model.strip()
+                    if isinstance(workdir, str) and _is_abs_project_path(workdir):
+                        session_projects[session_id] = workdir
+                    session_activity[session_id] = activity
+            except sqlite3.Error:
+                session_activity.clear()
+
+        # node_id is only needed for deduplication of older replies.
+        node = "node_id" if "node_id" in columns else "rowid"
+
+        def read_days(where="", params=()):
+            rows = connection.execute(f"""
+                SELECT session_id, {node}, chat_message, created_at
+                FROM message_nodes {where}
+                ORDER BY created_at ASC, {node} ASC
+            """, params)
+            return _devin_days_from_rows(rows, session_models, session_projects)
+
+        row_id = columns.get("row_id")
+        partitionable = (partitions is not None and session_activity
+                         and "last_activity_at" in session_columns
+                         and row_id and row_id[2].upper() == "INTEGER"
+                         and row_id[5] == 1 and columns["session_id"][3])
+        if partitionable and connection.execute("""
+                SELECT 1 FROM pragma_index_list('message_nodes') AS idx
+                JOIN pragma_index_info(idx.name) AS col
+                WHERE idx.partial = 0 AND col.seqno = 0 AND col.name = 'session_id'
+                LIMIT 1
+            """).fetchone():
+            # The session index covers this query, leaving message bodies unread.
+            current = {}
+            for session_id, count, last_row in connection.execute("""
+                    SELECT session_id, COUNT(*), MAX(row_id)
+                    FROM message_nodes GROUP BY session_id
+                """):
+                stamp = [count, last_row, session_activity.get(session_id),
+                         session_models.get(session_id), session_projects.get(session_id)]
+                saved = partitions.get(session_id)
+                if saved and saved.get("stamp") == stamp:
+                    current[session_id] = saved
+                else:
+                    current[session_id] = {
+                        "stamp": stamp, "days": read_days("WHERE session_id = ?", (session_id,))}
+            days = _devin_merge_session_days(current)
+            partitions.clear()
+            partitions.update(current)
+            return days
+
+        if partitions is not None:
+            partitions.clear()
+        return read_days()
+    finally:
+        connection.close()
 
 
 def scan_devin(bounds, cache):
@@ -15201,10 +15658,24 @@ def scan_devin(bounds, cache):
     cache_key = "db:" + db_path
     signature = _sqlite_signature(db_path)
     entry = fc.get(cache_key)
-    if not entry or entry.get("sig") != signature \
-            or entry.get("version") != _DEVIN_COST_VERSION:
-        entry = {"sig": signature, "days": _scan_devin_cli_database(db_path),
-                 "version": _DEVIN_COST_VERSION}
+    stat = os.stat(db_path)
+    file_id = f"{stat.st_dev}:{stat.st_ino}"
+    now = int(_time.time())
+    valid_cache = (entry and entry.get("version") == _DEVIN_COST_VERSION
+                   and entry.get("file_id") == file_id)
+    last_full_scan = entry.get("last_full_scan", 0) if valid_cache else 0
+    recheck_due = now - last_full_scan >= _DEVIN_SESSION_RECHECK_SECONDS
+    if (not valid_cache or entry.get("sig") != signature
+            or (entry.get("recheck_pending") and recheck_due)):
+        # Recheck sessions after writes in case older rows changed without advancing
+        # the session activity timestamp, including when the writer has since stopped.
+        partitions = dict(entry.get("partitions", {})) if valid_cache and not recheck_due else {}
+        reused = bool(partitions)
+        days = _scan_devin_cli_database(db_path, partitions)
+        entry = {"sig": signature, "file_id": file_id, "days": days,
+                 "partitions": partitions, "version": _DEVIN_COST_VERSION,
+                 "last_full_scan": last_full_scan if reused else now,
+                 "recheck_pending": reused and bool(partitions)}
         fc.clear()
         fc[cache_key] = entry
         cache["_dirty"] = True
@@ -18066,7 +18537,7 @@ def scan_claude_plan():
 
 
 @_with_scan_cache_lock
-def compute(local_only=False):
+def compute(local_only=False, *, opencode_go_quota=False):
     bounds = range_bounds()
     cache = _load_scan_cache()
     errors = {}
@@ -18254,18 +18725,18 @@ def compute(local_only=False):
     hranges = {k: hermes_range(hm["ranges"][k]) for k in RANGE_KEYS}
     oranges = {k: openclaw_range(oc["ranges"][k]) for k in RANGE_KEYS}
 
-    def token_usage_range(b):
+    def token_usage_range(b, model_formatter=_format_token_models):
         denom = b["cr"] + b["cw"] + b["in"]
         hit = (b["cr"] / denom * 100) if denom else 0.0
         return {"hit": hit, "in": b["in"], "out": b["out"], "cr": b["cr"], "cw": b["cw"],
                 "reason": b["reason"], "cost": b["cost"], "cost_cny": b.get("cost_cny", 0),
                 "credits": b.get("credits", 0.0), "sessions": len(b["sessions"]),
-                "models": _format_token_models(b["models"]), "perf": _perf_summary(b.get("perf"))}
+                "models": model_formatter(b["models"]), "perf": _perf_summary(b.get("perf"))}
 
     piranges = {k: token_usage_range(pi["ranges"][k]) for k in RANGE_KEYS}
     paranges = {k: token_usage_range(prime["ranges"][k]) for k in RANGE_KEYS}
     zcranges = {k: token_usage_range(zc["ranges"][k]) for k in RANGE_KEYS}
-    dvranges = {k: token_usage_range(dv["ranges"][k]) for k in RANGE_KEYS}
+    dvranges = {k: token_usage_range(dv["ranges"][k], _format_devin_models) for k in RANGE_KEYS}
     mmranges = {k: token_usage_range(mm["ranges"][k]) for k in RANGE_KEYS}
     mcranges = {k: token_usage_range(mc["ranges"][k]) for k in RANGE_KEYS}
     wbranges = {k: token_usage_range(wb["ranges"][k]) for k in RANGE_KEYS}
@@ -18304,7 +18775,7 @@ def compute(local_only=False):
         kimi_plan = kimi_updated = None
         kimi_quota = _kimi_quota_values(None)
         provider_quotas = {name: {} for name in (
-            "zed", "sub2api", "zai", "antigravity", "devin", "minimax", "cursor", "grok_bot")}
+            "zed", "sub2api", "zai", "antigravity", "devin", "minimax", "cursor", "grok_bot", "opencode_go")}
         codex_reset_cards = {}
     else:
         plan = _safe_scan("claude_plan", scan_claude_plan, lambda: {}, errors) or {}
@@ -18315,7 +18786,7 @@ def compute(local_only=False):
         kimi_limits, kimi_plan, kimi_updated = kimi_live if kimi_live else (None, None, None)
         kimi_quota = _kimi_quota_values(kimi_limits, updated_at=kimi_updated)
         grok_bot_cache_key = _grok_bot_provider_days_cache_key()
-        provider_quotas = scan_provider_quotas(errors)
+        provider_quotas = scan_provider_quotas(errors, opencode_go_quota=opencode_go_quota)
         _cache_dashboard_days(
             cache, _CURSOR_PROVIDER_DAYS_CACHE_KEY,
             ((provider_quotas.get("cursor") or {}).get("usage") or {}).get("days", {}))
@@ -18432,6 +18903,7 @@ def compute(local_only=False):
         },
         "opencode": {
             "ranges": ocranges,
+            "quota": provider_quotas["opencode_go"],
         },
         "qwencode": {
             "ranges": qwcranges,
@@ -18484,13 +18956,17 @@ def _recalc_costs(result):
             for m in r["models"]:
                 name = m.get("name", "")
                 model_id = m.get("model_id")
-                price_id = (_pricing_id(model_id) if isinstance(model_id, str) else None)
-                if not price_id:
-                    price_id = _pricing_id(name)
-                # 单价借自别的模型（沿用上一个版本 / 家族代表）时注明参照
-                identity = model_id if isinstance(model_id, str) else _model_identity_id(name)
-                m["pref"] = (nice_model(price_id)
-                             if price_id and _model_identity_id(price_id) != identity else None)
+                if tool_key == "devin":
+                    price_id = _devin_price_id(model_id or name)
+                    m["pref"] = None
+                else:
+                    price_id = (_pricing_id(model_id) if isinstance(model_id, str) else None)
+                    if not price_id:
+                        price_id = _pricing_id(name)
+                    # 单价借自别的模型（沿用上一个版本 / 家族代表）时注明参照
+                    identity = model_id if isinstance(model_id, str) else _model_identity_id(name)
+                    m["pref"] = (nice_model(price_id)
+                                 if price_id and _model_identity_id(price_id) != identity else None)
                 authoritative_cost = float(m.get("cost", 0) or 0)
                 if tool_key == "deepseek_harness":
                     total_cost += authoritative_cost
@@ -18633,12 +19109,12 @@ def _sync_safe_usage_payload(payload):
     for key in ("cursor", "zed", "sub2api", "zai", "antigravity"):
         snapshot.pop(key, None)
     errors = snapshot.get("_errors")
-    if isinstance(errors, dict) and "antigravity_quota" in errors:
+    local_quota_errors = {"antigravity_quota", "opencode_go_quota"}
+    if isinstance(errors, dict) and local_quota_errors.intersection(errors):
         # Readout errors can include local connection or header details.
-        snapshot["_errors"] = {key: value for key, value in errors.items() if key != "antigravity_quota"}
-    # Devin / MiniMax Code 把 token 与账号额度放在同一个键下：token 要同步，
-    # 额度（Devin 的那行带着登录邮箱）同样只留在本机。
-    for key in ("devin", "minimax"):
+        snapshot["_errors"] = {key: value for key, value in errors.items() if key not in local_quota_errors}
+    # These tools synchronize token totals but keep account quotas local.
+    for key in ("devin", "minimax", "opencode"):
         tool = snapshot.get(key)
         if isinstance(tool, dict) and "quota" in tool:
             tool = dict(tool)
@@ -18696,12 +19172,13 @@ def _pricing_metadata():
 
 
 def main_json():
-    d = compute(local_only="--local-only" in sys.argv)
+    local_only = "--local-only" in sys.argv
+    d = compute(local_only=local_only, opencode_go_quota=not local_only)
     d["_pricing"] = _pricing_metadata()
     print(json.dumps(d, ensure_ascii=False))
     if "--no-sync-snapshot" not in sys.argv:
         _write_configured_sync_snapshot(d)
-    if "--local-only" not in sys.argv:
+    if not local_only:
         _schedule_pricing_refresh(d)
 
 

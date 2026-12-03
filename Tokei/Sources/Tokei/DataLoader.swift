@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import CZstd
 import TokeiUpdateSecurity
 
@@ -558,8 +559,9 @@ final class DataLoader {
                 raw["claude"] = claude
             }
             guard let cleaned = try? JSONSerialization.data(withJSONObject: raw),
-                  let usage = try? Usage.decode(from: cleaned)
+                  var usage = try? Usage.decode(from: cleaned)
             else { continue }
+            if url != lastUsageURL { usage.opencode.quota = nil }
             return usage
         }
         return nil
@@ -794,8 +796,20 @@ final class DataLoader {
         } else {
             environment.removeValue(forKey: "TOKEI_CLAUDE_QUOTA_JSON")
         }
-        for (key, value) in ProviderCredentialStore.environmentOverrides() {
-            environment[key] = value
+        let localOnly = args.contains("--local-only")
+        let openCodeGoLookup = args.contains("--json") &&
+            args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" }
+        environment.removeValue(forKey: "TOKEI_OPENCODE_GO_API_KEY")
+        environment.removeValue(forKey: "TOKEI_OPENCODE_GO_QUOTA")
+        environment.removeValue(forKey: "TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE")
+        environment.removeValue(forKey: "TOKEI_PROVIDER_KEYS_STDIN")
+        if !openCodeGoLookup {
+            environment["TOKEI_OPENCODE_GO_QUOTA"] = "0"
+        }
+        if !localOnly {
+            for (key, value) in ProviderCredentialStore.environmentOverrides() {
+                environment[key] = value
+            }
         }
         proc.environment = environment
         let outPipe = Pipe()

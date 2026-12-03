@@ -111,6 +111,7 @@ struct PanelView: View {
     /// 默认关闭：开启后仅查询千问办公桌面端暴露在本机回环地址上的额度接口。
     @AppStorage("qwenWorkQuotaEnabled") private var qwenWorkQuotaEnabled = false
     @AppStorage("doubaoWorkQuotaEnabled") private var doubaoWorkQuotaEnabled = false
+    @AppStorage("openCodeGoQuotaEnabled") private var openCodeGoQuotaEnabled = false
     /// 默认关闭：仅在 Desktop 缓存不可用时复用 Claude Code CLI 登录态查询官方额度。
     @AppStorage("claudeCLIQuotaEnabled") private var claudeCLIQuotaEnabled = false
     @AppStorage(ClaudeAccountDisplayNames.defaultsKey) private var claudeAccountDisplayNames = "{}"
@@ -465,7 +466,8 @@ struct PanelView: View {
         let par = u.prime_agent.ranges.get(sel)
         let wr = u.workbuddy.ranges.get(sel), wair = u.workbuddyAI.ranges.get(sel)
         let cbr = u.codebuddy.ranges.get(sel)
-        let or = u.opencode.ranges.get(sel)
+        let openCodeRange = u.opencode.ranges.get(sel)
+        let openCodeGoQuota = (openCodeGoQuotaEnabled || Shot.isOffline) ? u.opencode.quota : nil
         let dshr = u.deepseekHarness.ranges.get(sel)
         let cursorUsage = u.cursor.usage?.ranges.get(sel) ?? TokenUsageRange()
         let zaiUsage = u.zai.usage?.ranges.get(sel) ?? TokenUsageRange()
@@ -591,8 +593,10 @@ struct PanelView: View {
                                                           modelsOpen: $deepSeekHarnessModelsOpen,
                                                           inclusiveIO: true,
                                                           toolID: "deepseek_harness"))),
-            ToolCardItem(id: "opencode", name: "OpenCode", visible: showOpenCode, active: or.sessions > 0,
-                         tint: Theme.opencode, content: AnyView(tokenUsageBlock(title: "OpenCode", or, tint: Theme.opencode, modelsOpen: $openCodeModelsOpen, toolID: "opencode"))),
+            ToolCardItem(id: "opencode", name: "OpenCode", visible: showOpenCode,
+                         active: openCodeRange.sessions > 0 || openCodeGoQuota != nil,
+                         tint: Theme.opencode,
+                         content: AnyView(openCodeBlock(openCodeRange, quota: openCodeGoQuota))),
             ToolCardItem(id: "qwencode", name: "Qwen Code", visible: showQwenCode, active: qcr.sessions > 0,
                          tint: Theme.qwencode, content: AnyView(tokenUsageBlock(title: "Qwen Code", qcr, tint: Theme.qwencode, modelsOpen: $qwenCodeModelsOpen, toolID: "qwencode"))),
             ToolCardItem(id: "qwenwork", name: L("千问办公"), visible: showQwenWork,
@@ -1017,14 +1021,66 @@ struct PanelView: View {
         }
     }
 
+    private func openCodeBlock(_ range: TokenUsageRange, quota: ProviderQuotaStat?) -> some View {
+        let hasSessions = range.sessions > 0
+        return VStack(alignment: .leading, spacing: 11) {
+            if hasSessions || quota == nil {
+                tokenUsageBlock(
+                    title: "OpenCode", range, tint: Theme.opencode,
+                    modelsOpen: $openCodeModelsOpen, toolID: "opencode"
+                )
+            } else {
+                cardHead("OpenCode", tint: Theme.opencode)
+            }
+            if let quota {
+                if hasSessions { thinDivider }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L("OpenCode Go / Go Plus 额度"))
+                        .font(.system(size: Theme.fontSize(10), weight: .semibold))
+                        .foregroundStyle(Theme.tSecondary)
+                    if quota.available {
+                        providerQuotaContent(quota, tint: Theme.opencode, showsUsedPercentage: true)
+                    } else {
+                        Text(openCodeGoQuotaMessage(quota.status))
+                            .font(.system(size: Theme.fontSize(10)))
+                            .foregroundStyle(Theme.tTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func openCodeGoQuotaMessage(_ status: String?) -> String {
+        switch status {
+        case "missing_key":
+            return L("请打开已登录的 OpenCode。")
+        case "invalid_key":
+            return L("OpenCode Go 密钥验证失败。请检查 OpenCode 中配置的 Go 密钥。")
+        case "no_subscription":
+            return L("此密钥无权查询 OpenCode Go 额度。请检查密钥权限和 Go 或 Go Plus 订阅状态。")
+        default:
+            return L("暂时无法查询 OpenCode Go 额度。")
+        }
+    }
+
     /// Devin 的两个来源互不相干，卡片上也分开呈现：上半是 CLI 会话库里的
     /// 本地 token，下半是桌面端启动时写下的套餐额度。任何一半有数据就画那一半。
     func devinBlock(_ r: TokenUsageRange, quota: ProviderQuotaStat) -> some View {
-        tokenAndQuotaBlock(
+        let setupHint = L("请打开一次 Devin 桌面端并登录，它会把套餐额度写入本地；")
+            + L("Token 统计来自 Devin CLI 的会话库。")
+        let quotaHint: String?
+        switch quota.status {
+        case "cache_expired":
+            quotaHint = L("Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。")
+        case "desktop_cache_missing":
+            quotaHint = setupHint
+        default:
+            quotaHint = nil
+        }
+        return tokenAndQuotaBlock(
             title: "Devin", toolID: "devin", tint: Theme.devin, r, quota: quota,
-            modelsOpen: $devinModelsOpen,
-            emptyHint: L("请打开一次 Devin 桌面端并登录，它会把套餐额度写入本地；")
-                + L("Token 统计来自 Devin CLI 的会话库。"))
+            modelsOpen: $devinModelsOpen, emptyHint: setupHint, quotaHint: quotaHint)
     }
 
     /// MiniMax Code：token 来自桌面端的本地库，额度要用户在设置里填 Token Plan Key
@@ -1039,7 +1095,7 @@ struct PanelView: View {
 
     private func tokenAndQuotaBlock(
         title: String, toolID: String, tint: Color, _ r: TokenUsageRange,
-        quota: ProviderQuotaStat, modelsOpen: Binding<Bool>, emptyHint: String
+        quota: ProviderQuotaStat, modelsOpen: Binding<Bool>, emptyHint: String, quotaHint: String? = nil
     ) -> some View {
         let hasUsage = r.sessions > 0
         return VStack(alignment: .leading, spacing: 11) {
@@ -1057,8 +1113,9 @@ struct PanelView: View {
             if quota.available {
                 if hasUsage { thinDivider }
                 providerQuotaContent(quota, tint: tint)
-            } else if !hasUsage {
-                Text(emptyHint)
+            } else if let hint = quotaHint ?? (hasUsage ? nil : emptyHint) {
+                if hasUsage { thinDivider }
+                Text(hint)
                     .font(.system(size: Theme.fontSize(10)))
                     .foregroundStyle(Theme.tTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1146,7 +1203,9 @@ struct PanelView: View {
     }
 
     @ViewBuilder
-    func providerQuotaContent(_ quota: ProviderQuotaStat, tint: Color) -> some View {
+    func providerQuotaContent(
+        _ quota: ProviderQuotaStat, tint: Color, showsUsedPercentage: Bool = false
+    ) -> some View {
         if quota.plan != nil || quota.account != nil {
             HStack(spacing: 6) {
                 if let plan = quota.plan, !plan.isEmpty {
@@ -1165,13 +1224,17 @@ struct PanelView: View {
 
         ForEach(quota.windows) { window in
             if window.usage_known, let used = window.used_pct {
+                let stale = showsUsedPercentage && (quota.stale ||
+                    SubscriptionQuotaPresentation.hasResetSinceReading(stale: true, reset: window.reset))
                 // 采集器给的窗口名、说明是中文原文，显示时才翻译。
                 quotaRow(
                     title: L10n.data(window.title),
                     pct: max(0, min(100, 100 - used)),
                     detail: window.detail.map { L10n.data($0) },
                     reset: window.reset,
-                    tint: tint
+                    tint: tint,
+                    stale: stale,
+                    showsUsedPercentage: showsUsedPercentage
                 )
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -2776,9 +2839,11 @@ struct PanelView: View {
     /// 缓存读数保留到窗口重置。Claude 卡片用下方的更新时间提示新鲜度，
     /// 同一窗口内沿用正常条色。
     func quotaRow(title: String, pct: Double, detail: String? = nil, reset: Int?,
-                  tint: Color, stale: Bool = false, dimWhenStale: Bool = true) -> some View {
+                  tint: Color, stale: Bool = false, dimWhenStale: Bool = true,
+                  showsUsedPercentage: Bool = false) -> some View {
         let low = pct <= 15 && !stale
         let dimmed = stale && dimWhenStale
+        let displayedPct = showsUsedPercentage ? 100 - pct : pct
         let resetSinceReading = SubscriptionQuotaPresentation.hasResetSinceReading(
             stale: stale, reset: reset)
         return VStack(spacing: 4) {
@@ -2795,13 +2860,15 @@ struct PanelView: View {
                         .font(.system(size: Theme.fontSize(11), weight: .semibold))
                         .foregroundStyle(Theme.tTertiary)
                 } else {
-                    Text(SubscriptionQuotaPresentation.remainingLabel(pct))
+                    Text(showsUsedPercentage
+                         ? L("已用 %@%%", String(format: "%.0f", displayedPct))
+                         : SubscriptionQuotaPresentation.remainingLabel(pct))
                         .font(.system(size: Theme.fontSize(12), weight: .semibold, design: .monospaced))
                         .foregroundStyle(low ? AnyShapeStyle(.red)
                                              : AnyShapeStyle(dimmed ? Theme.tTertiary : Theme.tPrimary))
                     // 无重置时间时不显示「· ?」，避免分产品行误导。
-                    if reset != nil {
-                        Text("· \(Fmt.reset(reset))")
+                    if let reset {
+                        Text(showsUsedPercentage ? L("重置于 %@", Fmt.reset(reset)) : "· \(Fmt.reset(reset))")
                             .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
                             .foregroundStyle(Theme.tTertiary)
                     }
@@ -2809,7 +2876,7 @@ struct PanelView: View {
             }
             // 已经翻篇的窗口不画旧进度条：空条像「剩 0%」，满条像「回满了」，都不对
             if !resetSinceReading {
-                MiniBar(value: pct, tint: low ? .red : tint.opacity(dimmed ? 0.4 : 1))
+                MiniBar(value: displayedPct, tint: low ? .red : tint.opacity(dimmed ? 0.4 : 1))
             }
         }
         .opacity(dimmed ? 0.65 : 1)
@@ -3035,6 +3102,7 @@ struct PanelView: View {
     @State private var miniMaxKey = ""
     @State private var miniMaxKeyStored = false
     @State private var providerSettingsResult = ""
+    @State private var openCodeGoSettingsError = ""
     @State private var grokBotAuthorizing = false
     @State private var grokBotAuthorizationResult = ""
     @State private var zedAuthorizing = false
@@ -3771,6 +3839,32 @@ struct PanelView: View {
         return host == "localhost" || host == "127.0.0.1" || host == "::1"
     }
 
+    @ViewBuilder
+    private var openCodeGoQuotaSettings: some View {
+        settingsToggleRow(L("OpenCode Go / Go Plus 额度查询"), isOn: Binding(
+            get: { openCodeGoQuotaEnabled }, set: setOpenCodeGoQuotaEnabled
+        ))
+        Text(L("开启后自动使用 OpenCode 的登录态或已配置的 Go 密钥查询额度。"))
+            .font(.system(size: Theme.fontSize(8.5)))
+            .foregroundStyle(Theme.tTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+        if !openCodeGoSettingsError.isEmpty {
+            Text(openCodeGoSettingsError)
+                .font(.system(size: Theme.fontSize(8.5)))
+                .foregroundStyle(Theme.tSecondary)
+        }
+    }
+
+    private func setOpenCodeGoQuotaEnabled(_ enabled: Bool) {
+        guard SyncManager.setProviderQuotaEnabled("opencode_go", enabled: enabled) else {
+            openCodeGoSettingsError = L("保存失败")
+            return
+        }
+        openCodeGoQuotaEnabled = enabled
+        openCodeGoSettingsError = ""
+        store.refresh()
+    }
+
     var settingsPrivacySection: some View {
         settingsSection("lock.shield", L("隐私与额度")) {
             settingsToggleRow(L("应用活跃统计"), isOn: $activityStatisticsEnabled)
@@ -3822,6 +3916,9 @@ struct PanelView: View {
                     }
                 }
             }
+
+            thinDivider
+            openCodeGoQuotaSettings
 
             thinDivider
 
@@ -3949,6 +4046,8 @@ struct PanelView: View {
     /// 新 Provider 默认关闭；Antigravity 跟随现有 Gemini / Antigravity 卡片开关。
     static func syncProviderQuotaConfigOnLaunch() {
         let defaults = UserDefaults.standard
+        defaults.set(ProviderCredentialStore.openCodeGoQuotaEnabled,
+                     forKey: "openCodeGoQuotaEnabled")
         let settings: [(String, String, Bool)] = [
             ("antigravity", "showGemini", true),
             ("devin", "showDevin", true),

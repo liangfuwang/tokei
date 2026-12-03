@@ -1,6 +1,16 @@
 /* Tokei · English。key 是中文原文，见 Tokei/Sources/Tokei/L10n.swift。 */
 /* 法、日、韩缺的词条会回退英文；新增界面文案至少补上英文（tests/test_localization.py 会检查）。 */
 
+/* OpenCode Go quota */
+"OpenCode Go / Go Plus 额度" = "OpenCode Go / Go Plus quota";
+"OpenCode Go / Go Plus 额度查询" = "OpenCode Go / Go Plus quota lookup";
+"开启后自动使用 OpenCode 的登录态或已配置的 Go 密钥查询额度。" = "When enabled, Tokei checks quota using your OpenCode session or an existing Go key configured in OpenCode.";
+"请打开已登录的 OpenCode。" = "Open OpenCode and make sure you are signed in.";
+"OpenCode Go 密钥验证失败。请检查 OpenCode 中配置的 Go 密钥。" = "OpenCode Go key verification failed. Check the Go key configured in OpenCode.";
+"此密钥无权查询 OpenCode Go 额度。请检查密钥权限和 Go 或 Go Plus 订阅状态。" = "This key cannot query OpenCode Go quota. Check the key permissions and the status of your Go or Go Plus subscription.";
+"暂时无法查询 OpenCode Go 额度。" = "OpenCode Go quota is temporarily unavailable.";
+"重置于 %@" = "Resets %@";
+
 " · %@ 台设备已合并" = " · %@ devices merged";
 " · 更新中" = " · Updating";
 "%@ Credits" = "%@ Credits";
@@ -743,3 +753,4 @@
 "远端持续更新，三次同步重试均失败" = "The remote kept changing; all three sync retries failed";
 "检测到其他设备同时更新，正在重试 %@/3" = "Another device updated at the same time; retrying %@/3";
 "push 失败" = "Push failed";
+"Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。" = "Devin’s quota cache has expired. Open Devin Desktop to refresh it.";

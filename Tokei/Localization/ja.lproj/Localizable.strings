@@ -1,4 +1,15 @@
 /* Tokei · 日本語。key 是中文原文，见 Tokei/Sources/Tokei/L10n.swift。 */
+
+/* OpenCode Go quota */
+"OpenCode Go / Go Plus 额度" = "OpenCode Go / Go Plus 利用枠";
+"OpenCode Go / Go Plus 额度查询" = "OpenCode Go / Go Plus の利用枠を確認";
+"开启后自动使用 OpenCode 的登录态或已配置的 Go 密钥查询额度。" = "有効にすると、OpenCode のログインセッションまたは OpenCode に設定済みの Go キーで利用枠を確認します。";
+"请打开已登录的 OpenCode。" = "OpenCode を起動してログインしてください。";
+"OpenCode Go 密钥验证失败。请检查 OpenCode 中配置的 Go 密钥。" = "OpenCode Go キーを認証できませんでした。OpenCode に設定した Go キーを確認してください。";
+"此密钥无权查询 OpenCode Go 额度。请检查密钥权限和 Go 或 Go Plus 订阅状态。" = "このキーでは OpenCode Go の利用枠を取得できません。キーの権限と Go または Go Plus の契約状況を確認してください。";
+"暂时无法查询 OpenCode Go 额度。" = "現在、OpenCode Go の利用枠を取得できません。";
+"重置于 %@" = "%@ にリセット";
+
 /* 法、日、韩缺的词条会回退英文；新增界面文案至少补上英文（tests/test_localization.py 会检查）。 */
 
 " · %@ 台设备已合并" = " · %@台のデバイスを統合";
@@ -591,3 +602,4 @@
 "Gemini / Antigravity 的今日用量包含 Gemini CLI；本周期为 Antigravity 各周额度池的本机用量合计。" = "今日の使用量には Gemini CLI を含みます。現在のサイクルは Antigravity の各週次利用枠プールのローカル使用量の合計です。";
 "托盘显示" = "トレイの表示";
 "Windows 通过托盘悬停提示展示所选数据。" = "Windows では、トレイアイコンのツールチップに選択したデータを表示します。";
+"Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。" = "Devin の利用枠キャッシュの有効期限が切れました。Devin デスクトップアプリを開いて更新してください。";

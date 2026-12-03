@@ -103,6 +103,9 @@ export function PrivacySection() {
       <ThinDivider />
       {row(L("千问办公额度查询"), "qwenWorkQuotaEnabled")}
       <Note>{L("默认关闭。开启后，Tokei 仅连接千问办公桌面端在本机 127.0.0.1 提供的受保护接口；千问办公可能随之向官方服务刷新额度。Tokei 不读取或保存登录凭据，需保持千问办公已登录并运行。")}</Note>
+      <ThinDivider />
+      {row(L("OpenCode Go / Go Plus 额度查询"), "openCodeGoQuotaEnabled")}
+      <Note>{L("开启后自动使用 OpenCode 的登录态或已配置的 Go 密钥查询额度。")}</Note>
       {error && <Note>{error}</Note>}
     </SettingsSection>
   );
