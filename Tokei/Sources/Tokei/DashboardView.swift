@@ -837,9 +837,10 @@ struct DashboardView: View {
         var data = fallback ?? WrappedData()
         data.total_tokens = totalTokens
         data.total_cost = totalCost
-        data.cost_cny = [usage.deepseekHarness, usage.opencode,
-                         usage.workbuddy, usage.workbuddyAI, usage.codebuddy]
-            .reduce(0) { $0 + ($1.ranges.get(key).cost_cny ?? 0) }
+        // 上游 v1.0.57 起 opencode 是 OpenCodeStat（带额度），这里只取 ranges 汇总人民币。
+        data.cost_cny = [usage.deepseekHarness.ranges, usage.opencode.ranges,
+                         usage.workbuddy.ranges, usage.workbuddyAI.ranges, usage.codebuddy.ranges]
+            .reduce(0) { $0 + ($1.get(key).cost_cny ?? 0) }
         data.top_model = WrappedModel(name: top?.name ?? "-", tokens: top?.tokens ?? 0)
         data.period = period.rawValue
         if data.first_day.isEmpty {

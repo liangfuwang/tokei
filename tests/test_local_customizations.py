@@ -260,7 +260,7 @@ class SwiftCustomizationTests(SourceGuard):
         self.assertInSource("DSH Desktop/harness/sessions", "DataLoader.swift")
 
     def test_dashboard_shows_tencent_yuan(self):
-        self.assertInSource("usage.workbuddy, usage.workbuddyAI, usage.codebuddy", "DashboardView.swift")
+        self.assertInSource("usage.workbuddy.ranges, usage.workbuddyAI.ranges, usage.codebuddy.ranges", "DashboardView.swift")
         self.assertInSource('day.cny_by_tool?["workbuddy"]', "DashboardView.swift")
         self.assertInSource('L("未计费")', "Design.swift")
 
