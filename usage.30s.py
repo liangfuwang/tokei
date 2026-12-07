@@ -18378,8 +18378,41 @@ def _parse_claude_quota_record(record):
         "qf": fable_limit.get("percent"),
         "qf_reset": _iso_to_epoch(fable_limit.get("resets_at")),
         "q_updated": int(record["mtime_ns"] // 1_000_000_000),
+        "org": _claude_cache_organization(data),
     }
     return result if any(result[key] is not None for key in ("q5", "q7", "qf")) else None
+
+
+_CLAUDE_CACHE_ORG_RE = re.compile(rb"organizations/([0-9a-fA-F-]{36})/usage")
+
+
+def _claude_cache_organization(data):
+    """缓存条目 URL 里的组织 ID（/api/organizations/<org>/usage），用来认出桌面版登录的账号。"""
+    match = _CLAUDE_CACHE_ORG_RE.search(data)
+    return match.group(1).decode("ascii").lower() if match else None
+
+
+def _claude_account_organization(config_file):
+    """只读 .claude.json 的 oauthAccount.organizationUuid，不碰钥匙串。"""
+    data = _load_json(config_file, {})
+    account = data.get("oauthAccount") if isinstance(data, dict) else None
+    org = account.get("organizationUuid") if isinstance(account, dict) else None
+    return org.lower() if isinstance(org, str) and org else None
+
+
+def _claude_desktop_quota_is_primary(org):
+    """桌面版额度是否属于默认账号。认不出组织 ID、或默认账号没有 OAuth 登录态时按默认账号处理；
+    属于额外账号（~/.claude-<name>）或别的账号时不算默认账号的。与 App 的 claudeDesktopOwner 同一口径。"""
+    if not org:
+        return True
+    primary_org = _claude_account_organization(os.path.join(HOME, ".claude.json"))
+    if primary_org == org:
+        return True
+    if primary_org is not None:
+        return False
+    return not any(
+        _claude_account_organization(os.path.join(path, ".claude.json")) == org
+        for _name, path in _claude_extra_accounts())
 
 
 def _claude_quota_with_freshness(snapshot, now=None):
@@ -18524,11 +18557,18 @@ def _scan_claude_plan_raw(now=None):
     state["version"] = _CLAUDE_QUOTA_STATE_VERSION
     if state != original:
         _save_claude_quota_state(state)
+    if not isinstance(snapshot, dict) or not _claude_desktop_quota_is_primary(snapshot.get("org")):
+        return {}
+    snapshot = {key: value for key, value in snapshot.items() if key != "org"}
     return _claude_quota_with_freshness(snapshot, now=now)
 
 
 def scan_claude_plan():
-    quota = _claude_quota_from_environment() or _scan_claude_plan_raw()
+    # App 判定主卡没有额度（例如桌面版登录的是额外账号）时传 {}：不再自己扫桌面缓存。
+    if os.environ.get("TOKEI_CLAUDE_QUOTA_JSON", "").strip() == "{}":
+        quota = {}
+    else:
+        quota = _claude_quota_from_environment() or _scan_claude_plan_raw()
     if _IS_WINDOWS and _provider_quota_enabled("claude_cli"):
         bridge = _windows_native_bridge()
         if bridge:

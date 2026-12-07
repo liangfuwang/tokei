@@ -66,6 +66,23 @@ final class DataLoader {
         var qf: Double?
         var qfReset: Int?
         var updated: Int
+        /// 缓存条目 URL 里的组织 ID（/api/organizations/<org>/usage），用来认出桌面版登录的是哪个账号。
+        /// 旧版本存下的快照没有这一项，解码为 nil。
+        var org: String? = nil
+    }
+
+    /// 桌面版额度属于谁：默认账号、某个额外账号（~/.claude-<name>），或认不出的别的账号。
+    enum ClaudeDesktopOwner: Equatable {
+        case primary
+        case extra(String)
+        case other
+    }
+
+    private struct ClaudeQuotaScanResult {
+        /// 默认账号的额度（桌面版属于默认账号时与 CLI 额度择新，否则只有 CLI 额度）。
+        var primary: [String: Any]?
+        /// 桌面版登录的是额外账号时，那份额度归到该账号卡片。
+        var desktopExtra: (name: String, quota: [String: Any])?
     }
 
     private struct ClaudeQuotaState: Codable, Equatable {
@@ -199,8 +216,54 @@ final class DataLoader {
             q7Reset: isoToEpoch(sevenDay["resets_at"] as? String),
             qf: qf,
             qfReset: isoToEpoch(fableLimit["resets_at"] as? String),
-            updated: Int(record.modified)
+            updated: Int(record.modified),
+            org: claudeCacheOrganization(data)
         )
+    }
+
+    /// 从缓存条目里的请求 URL 取组织 ID：organizations/<36 位 UUID>/usage。
+    static func claudeCacheOrganization(_ data: Data) -> String? {
+        let prefix = Data("organizations/".utf8)
+        let suffix = Data("/usage".utf8)
+        var searchStart = data.startIndex
+        while let range = data.range(of: prefix, in: searchStart..<data.endIndex) {
+            let start = range.upperBound
+            let end = start + 36
+            if end + suffix.count <= data.endIndex,
+               data[end..<(end + suffix.count)] == suffix,
+               let org = String(data: data[start..<end], encoding: .ascii),
+               org.allSatisfy({ $0.isHexDigit || $0 == "-" }) {
+                return org.lowercased()
+            }
+            searchStart = range.upperBound
+        }
+        return nil
+    }
+
+    /// 只读某个配置目录登录态里的组织 ID（.claude.json 的 oauthAccount.organizationUuid），不碰钥匙串。
+    private static func claudeAccountOrganization(_ configFile: URL) -> String? {
+        guard let data = try? Data(contentsOf: configFile),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let account = root["oauthAccount"] as? [String: Any],
+              let org = account["organizationUuid"] as? String,
+              !org.isEmpty else { return nil }
+        return org.lowercased()
+    }
+
+    /// 桌面版额度属于哪个账号。认不出组织 ID、或默认账号没有 OAuth 登录态时按默认账号处理（与旧行为一致）；
+    /// 默认账号的组织 ID 已知且对不上、也不是任何额外账号时，归为别的账号，哪张卡都不显示。
+    static func claudeDesktopOwner(org: String?, home: URL) -> ClaudeDesktopOwner {
+        guard let org = org?.lowercased() else { return .primary }
+        let primaryOrg = claudeAccountOrganization(home.appendingPathComponent(".claude.json"))
+        if primaryOrg == org { return .primary }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []
+        let matches = names.sorted().filter { name in
+            guard name.hasPrefix(".claude-"), name.count > ".claude-".count else { return false }
+            let config = home.appendingPathComponent(name).appendingPathComponent(".claude.json")
+            return claudeAccountOrganization(config) == org
+        }
+        if matches.count == 1 { return .extra(String(matches[0].dropFirst(".claude-".count))) }
+        return primaryOrg == nil && matches.isEmpty ? .primary : .other
     }
 
     private static func claudeQuotaDictionary(
@@ -228,9 +291,19 @@ final class DataLoader {
     /// 缓存目录里两万多个文件，扫一遍要几百毫秒；一次刷新要用两遍，面板开着时 10 秒刷新一次。
     /// 而这份额度要等 Claude 桌面版自己去刷新才会变（几分钟一次），所以 60 秒内直接复用上次的结果。
     private static let claudeQuotaScanReuse: TimeInterval = 60
-    private static var lastClaudeQuotaScan: (at: Date, result: [String: Any]?)?
+    private static var lastClaudeQuotaScan: (at: Date, result: ClaudeQuotaScanResult)?
 
+    /// 默认账号（主卡）的额度。
     static func scanClaudeQuota(now: Date = Date()) -> [String: Any]? {
+        claudeQuotaScanResult(now: now).primary
+    }
+
+    /// 桌面版登录的是额外账号时，返回该账号名和桌面版额度。
+    static func claudeDesktopExtraQuota(now: Date = Date()) -> (name: String, quota: [String: Any])? {
+        claudeQuotaScanResult(now: now).desktopExtra
+    }
+
+    private static func claudeQuotaScanResult(now: Date) -> ClaudeQuotaScanResult {
         claudeQuotaScanLock.lock()
         defer { claudeQuotaScanLock.unlock() }
         if let last = lastClaudeQuotaScan {
@@ -242,7 +315,7 @@ final class DataLoader {
         return result
     }
 
-    private static func scanClaudeQuotaNow(now: Date) -> [String: Any]? {
+    private static func scanClaudeQuotaNow(now: Date) -> ClaudeQuotaScanResult {
         let nowEpoch = Int(now.timeIntervalSince1970)
         let horizon = now.timeIntervalSince1970 + claudeQuotaFutureSkew
         let records = claudeCacheRecords().filter { $0.modified <= horizon }
@@ -287,8 +360,13 @@ final class DataLoader {
                 candidateInvalid = true
             }
         }
+        // 旧版本存下的快照没有组织 ID，认不出账号：重读一次候选文件补上。
+        if selected == nil, !candidateInvalid, state.snapshot != nil, state.snapshot?.org == nil,
+           let record = candidateRecord, !inspected.contains(record.path) {
+            selected = inspect(record)
+        }
 
-        let desktopQuota = finishClaudeQuotaScan(
+        let desktopScan = finishClaudeQuotaScan(
             records: records,
             original: original,
             state: &state,
@@ -298,6 +376,24 @@ final class DataLoader {
             initialScan: initialScan,
             nowEpoch: nowEpoch
         )
+        var result = ClaudeQuotaScanResult()
+        var desktopQuota: [String: Any]?
+        if let desktopScan {
+            switch claudeDesktopOwner(org: state.snapshot?.org,
+                                      home: FileManager.default.homeDirectoryForCurrentUser) {
+            case .primary:
+                desktopQuota = desktopScan
+            case let .extra(name):
+                result.desktopExtra = (name, desktopScan)
+            case .other:
+                break
+            }
+        }
+        result.primary = primaryClaudeQuota(desktopQuota: desktopQuota, now: now)
+        return result
+    }
+
+    private static func primaryClaudeQuota(desktopQuota: [String: Any]?, now: Date) -> [String: Any]? {
         guard claudeCLIQuotaEnabled,
               !hasFreshClaudeCoreQuota(desktopQuota),
               let cliQuota = ClaudeCLIQuotaBridge.fetchQuota(now: now) else {
@@ -609,10 +705,11 @@ final class DataLoader {
                     }
                 }
                 normalizeClaudeQuota(&claude)
-                if claudeCLIQuotaEnabled {
-                    let extras = ClaudeCLIQuotaBridge.fetchExtraAccountQuotas()
-                    if !extras.isEmpty { claude["extra_accounts"] = extras }
+                var extras = claudeCLIQuotaEnabled ? ClaudeCLIQuotaBridge.fetchExtraAccountQuotas() : []
+                if let desktop = claudeDesktopExtraQuota() {
+                    extras = mergeDesktopQuota(desktop.quota, into: extras, account: desktop.name)
                 }
+                if !extras.isEmpty { claude["extra_accounts"] = extras }
                 raw["claude"] = claude
             }
             let cleaned = try JSONSerialization.data(withJSONObject: raw)
@@ -623,6 +720,39 @@ final class DataLoader {
             fputs("Tokei decode error: \(error)\n", stderr)
             return nil
         }
+    }
+
+    private static let claudeQuotaKeys = [
+        "q5", "q5_reset", "q7", "q7_reset", "qf", "qf_reset",
+        "q_updated", "q5_stale", "q7_stale", "qf_stale",
+    ]
+
+    /// 桌面版登录的是额外账号：它的额度并进该账号卡片，与该账号的 CLI 额度择新。
+    static func mergeDesktopQuota(
+        _ desktop: [String: Any],
+        into extras: [[String: Any]],
+        account name: String
+    ) -> [[String: Any]] {
+        let desktopHasQuota = ["q5", "q7", "qf"].contains { numberValue(desktop[$0]) != nil }
+        guard desktopHasQuota else { return extras }
+        var result = extras
+        guard let index = result.firstIndex(where: { $0["name"] as? String == name }) else {
+            var entry = desktop.filter { claudeQuotaKeys.contains($0.key) }
+            entry["name"] = name
+            result.append(entry)
+            return result
+        }
+        let cli = result[index]
+        let cliHasQuota = ["q5", "q7", "qf"].contains { numberValue(cli[$0]) != nil }
+        let desktopUpdated = intValue(desktop["q_updated"]) ?? 0
+        let cliUpdated = intValue(cli["q_updated"]) ?? 0
+        guard !cliHasQuota || desktopUpdated >= cliUpdated else { return result }
+        var entry: [String: Any] = ["name": name]
+        for key in claudeQuotaKeys {
+            if let value = desktop[key] { entry[key] = value }
+        }
+        result[index] = entry
+        return result
     }
 
     private static func persistCachedUsage(_ data: Data) {
@@ -753,7 +883,7 @@ final class DataLoader {
     """
 
     static func syncSnapshotCommand(deviceID: String, syncDir: String) -> SyncCommand {
-        let claudeQuota = nativeClaudeQuotaJSON() ?? ""
+        let claudeQuota = nativeClaudeQuotaJSON() ?? "{}"
         if pythonPath == "/usr/bin/env" {
             return SyncCommand(
                 executable: "/usr/bin/env",
@@ -791,11 +921,8 @@ final class DataLoader {
         environment["TOKEI_GROK_BOT_HELPER"] = grokBotHelper
         environment["TOKEI_GROK_BOT_HELPER_BLOCKED"] =
             grokBotHelper == nil || GrokBotHelperManager.isBackgroundAccessBlocked ? "1" : "0"
-        if let json = nativeClaudeQuotaJSON() {
-            environment["TOKEI_CLAUDE_QUOTA_JSON"] = json
-        } else {
-            environment.removeValue(forKey: "TOKEI_CLAUDE_QUOTA_JSON")
-        }
+        // 总是传：主卡没有额度时传 {}，采集器就不会再自己扫桌面缓存（那份可能属于别的账号）。
+        environment["TOKEI_CLAUDE_QUOTA_JSON"] = nativeClaudeQuotaJSON() ?? "{}"
         let localOnly = args.contains("--local-only")
         let openCodeGoLookup = args.contains("--json") &&
             args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" }

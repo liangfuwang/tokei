@@ -29,6 +29,54 @@ def source(name):
     return (SRC / name).read_text(encoding="utf-8")
 
 
+class ClaudeDesktopQuotaOwnerTests(unittest.TestCase):
+    """桌面版额度按组织 ID 认账号：属于额外账号时不能显示在默认账号卡上。"""
+
+    ORG_PRIMARY = "11111111-2222-3333-4444-555555555555"
+    ORG_EXTRA = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+    def _home(self, tmp, primary_org, extra_org):
+        home = Path(tmp)
+        if primary_org is not None:
+            (home / ".claude.json").write_text(
+                json.dumps({"oauthAccount": {"organizationUuid": primary_org}}), encoding="utf-8")
+        (home / ".claude-acc3").mkdir()
+        (home / ".claude-acc3" / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"organizationUuid": extra_org}}), encoding="utf-8")
+        return home
+
+    def test_org_is_read_from_cache_url(self):
+        data = (b"1/0/_dk_https://claude.ai https://claude.ai/api/organizations/"
+                + self.ORG_EXTRA.upper().encode() + b"/usage?via=plan\x00")
+        self.assertEqual(USAGE._claude_cache_organization(data), self.ORG_EXTRA)
+        self.assertIsNone(USAGE._claude_cache_organization(b"organizations/test/usage"))
+
+    def test_owner_by_org(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp, self.ORG_PRIMARY, self.ORG_EXTRA)
+            with mock.patch.object(USAGE, "HOME", str(home)):
+                self.assertTrue(USAGE._claude_desktop_quota_is_primary(self.ORG_PRIMARY))
+                self.assertFalse(USAGE._claude_desktop_quota_is_primary(self.ORG_EXTRA))
+                self.assertFalse(USAGE._claude_desktop_quota_is_primary(
+                    "99999999-9999-9999-9999-999999999999"))
+                self.assertTrue(USAGE._claude_desktop_quota_is_primary(None))
+
+    def test_unknown_primary_login_keeps_old_behaviour(self):
+        # 默认账号没有 OAuth 登录态（只用桌面版的单账号用户）：桌面版额度照旧显示在主卡
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp, None, self.ORG_EXTRA)
+            with mock.patch.object(USAGE, "HOME", str(home)):
+                self.assertTrue(USAGE._claude_desktop_quota_is_primary(
+                    "99999999-9999-9999-9999-999999999999"))
+                self.assertFalse(USAGE._claude_desktop_quota_is_primary(self.ORG_EXTRA))
+
+    def test_app_empty_quota_skips_python_desktop_scan(self):
+        with mock.patch.dict(os.environ, {"TOKEI_CLAUDE_QUOTA_JSON": "{}"}), \
+             mock.patch.object(USAGE, "_scan_claude_plan_raw",
+                               side_effect=AssertionError("must not rescan desktop cache")):
+            self.assertEqual(USAGE.scan_claude_plan(), {})
+
+
 class SourceGuard(unittest.TestCase):
     def assertInSource(self, needle, name):
         self.assertTrue(needle in source(name), f"{name} 里找不到定制代码：{needle}")
@@ -253,6 +301,15 @@ class SwiftCustomizationTests(SourceGuard):
         self.assertInSource("func fetchExtraAccountQuotas", "ClaudeCLIQuotaBridge.swift")
         self.assertInSource('"\\(defaultKeychainService)-\\(hash)"', "ClaudeCLIQuotaBridge.swift")
         self.assertInSource('claude["extra_accounts"]', "DataLoader.swift")
+
+    def test_desktop_quota_goes_to_the_account_the_desktop_app_is_logged_into(self):
+        # Claude 桌面版可能登录的是额外账号：按缓存 URL 的组织 ID 对 .claude.json 认账号，不能一律算默认账号
+        self.assertInSource("claudeCacheOrganization(data)", "DataLoader.swift")
+        self.assertInSource("switch claudeDesktopOwner(org: state.snapshot?.org", "DataLoader.swift")
+        self.assertInSource("mergeDesktopQuota(desktop.quota, into: extras, account: desktop.name)",
+                            "DataLoader.swift")
+        self.assertInSource('environment["TOKEI_CLAUDE_QUOTA_JSON"] = nativeClaudeQuotaJSON() ?? "{}"',
+                            "DataLoader.swift")
 
     def test_deepseek_harness_reads_cli_and_desktop_sessions(self):
         self.assertInSource(".dsh/sessions", "DataLoader.swift")
