@@ -644,6 +644,8 @@
 "Claude 账号显示名" = "Claude account display names";
 "默认账号" = "Default account";
 "留空使用原名称；仅修改本机显示名，不影响用量和账号登录。" = "Leave blank to use the original name. Changes only this Mac’s display names, not usage or account sign-in.";
+"在面板显示" = "Show in panel";
+"关闭「在面板显示」只隐藏该账号的卡片，不影响用量统计和菜单栏。" = "Turning off “Show in panel” only hides that account’s card; usage totals and the menu bar are unaffected.";
 "按 API 价估算；缺少完整明细时，周期首尾按 token 占比分摊" = "Estimated at API prices; cycle edges are split by token share when complete event details are unavailable";
 "这个周期约花了 %@" = "About %@ this cycle";
 "本周期已花" = "This cycle";

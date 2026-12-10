@@ -115,6 +115,7 @@ struct PanelView: View {
     /// 默认关闭：仅在 Desktop 缓存不可用时复用 Claude Code CLI 登录态查询官方额度。
     @AppStorage("claudeCLIQuotaEnabled") private var claudeCLIQuotaEnabled = false
     @AppStorage(ClaudeAccountDisplayNames.defaultsKey) private var claudeAccountDisplayNames = "{}"
+    @AppStorage(ClaudeAccountDisplayNames.hiddenDefaultsKey) private var claudeAccountHiddenCards = "[]"
     @State private var localClaudeAccountIDs = ["claude"]
     @AppStorage(ActivityReporter.enabledKey) private var activityStatisticsEnabled = true
     /// 菜单栏额度来源（与显示卡片独立），每项是一个具体窗口。
@@ -476,7 +477,8 @@ struct PanelView: View {
         let cpr = u.copilot.ranges.get(sel)
         let dvr = u.devin.ranges.get(sel), mmr = u.minimax.ranges.get(sel)
         let items: [ToolCardItem] = [
-            ToolCardItem(id: "claude", name: ClaudeAccountDisplayNames.title(for: "claude", in: claudeAccountDisplayNames), visible: showClaude,
+            ToolCardItem(id: "claude", name: ClaudeAccountDisplayNames.title(for: "claude", in: claudeAccountDisplayNames),
+                         visible: showClaude && !ClaudeAccountDisplayNames.isHidden("claude", in: claudeAccountHiddenCards),
                          active: cr.sessions > 0 || claudeMain.q5 != nil ||
                              claudeMain.q7 != nil || claudeMain.qf != nil,
                          tint: Theme.claude,
@@ -630,7 +632,8 @@ struct PanelView: View {
             let range = stat.ranges.get(sel)
             let title = ClaudeAccountDisplayNames.title(for: "claude-\(name)", in: claudeAccountDisplayNames)
             return ToolCardItem(
-                id: "claude-\(name)", name: title, visible: showClaude,
+                id: "claude-\(name)", name: title,
+                visible: showClaude && !ClaudeAccountDisplayNames.isHidden("claude-\(name)", in: claudeAccountHiddenCards),
                 active: range.sessions > 0 || range.tokens > 0 ||
                     stat.q5 != nil || stat.q7 != nil || stat.qf != nil,
                 tint: Theme.claude,
@@ -3497,9 +3500,24 @@ struct PanelView: View {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(claudeAccountIDs, id: \.self) { accountID in
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(accountID == "claude" ? "~/.claude" : "~/.claude-" + accountID.dropFirst("claude-".count))
-                            .font(.system(size: Theme.fontSize(8.5), design: .monospaced))
-                            .foregroundStyle(Theme.tTertiary)
+                        HStack(spacing: 6) {
+                            Text(accountID == "claude" ? "~/.claude" : "~/.claude-" + accountID.dropFirst("claude-".count))
+                                .font(.system(size: Theme.fontSize(8.5), design: .monospaced))
+                                .foregroundStyle(Theme.tTertiary)
+                            Spacer(minLength: 4)
+                            Text(L("在面板显示"))
+                                .font(.system(size: Theme.fontSize(8.5)))
+                                .foregroundStyle(Theme.tTertiary)
+                            Toggle("", isOn: Binding(
+                                get: { !ClaudeAccountDisplayNames.isHidden(accountID, in: claudeAccountHiddenCards) },
+                                set: { claudeAccountHiddenCards = ClaudeAccountDisplayNames.updatingHidden(claudeAccountHiddenCards, accountID: accountID, hidden: !$0) }
+                            ))
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .labelsHidden()
+                            .fixedSize()
+                            .accessibilityLabel(L("在面板显示") + " " + accountID)
+                        }
                         TextField(accountID == "claude" ? L("默认账号") : String(accountID.dropFirst("claude-".count)), text: Binding(
                             get: { ClaudeAccountDisplayNames.names(in: claudeAccountDisplayNames)[accountID] ?? "" },
                             set: { claudeAccountDisplayNames = ClaudeAccountDisplayNames.updating(claudeAccountDisplayNames, accountID: accountID, name: $0) }
@@ -3510,6 +3528,10 @@ struct PanelView: View {
                     }
                 }
                 Text(L("留空使用原名称；仅修改本机显示名，不影响用量和账号登录。"))
+                    .font(.system(size: Theme.fontSize(8.5)))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(L("关闭「在面板显示」只隐藏该账号的卡片，不影响用量统计和菜单栏。"))
                     .font(.system(size: Theme.fontSize(8.5)))
                     .foregroundStyle(Theme.tTertiary)
                     .fixedSize(horizontal: false, vertical: true)

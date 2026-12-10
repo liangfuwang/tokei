@@ -37,6 +37,7 @@ Swift 原生行为测试仅在 macOS 运行，Python 与源码守护仍在 Windo
 | Claude 多账号卡不显示工具汇总的「本周期已花」；单账号保留上游周期费用行，额度曲线页仍可查看工具汇总 | `PanelView.swift` 的 `claudeBlock(showCycleSpend:)` | 上游周期费用尚未按账号拆分，不能把所有账号合计冒充单个账号账单 |
 | 首页卡片按当前范围 token 用量从大到小排序（只排序，不改卡片大小），额外账号卡也参与排序 | 上游 v1.0.47 起自带排序；本 fork 只改 `UsageCardOrdering.swift` 的 `tokens(for:)`：认得 `claude-<name>`，默认账号卡按 `primaryAccount` 排 | 上游改这个函数时保住这两处 |
 | Claude 账号显示名：设置里按配置目录自定义，默认账号和额外账号均支持，留空保留原名称；只存本机偏好，不同步、不写账号目录 | `ClaudeAccountDisplayNames.swift`、`PanelView.swift` 的 `settingsClaudeAccountNamesSection` 与卡片标题；偏好键 `claudeAccountDisplayNames` | 保留卡片 ID 和原始账号名，不能用显示名参与用量归属或额度匹配；个人显示名不能硬编码进仓库 |
+| Claude 账号卡片按账号隐藏：设置「Claude 账号显示名」里每个账号有「在面板显示」开关，关掉只隐藏该卡（含底部「暂无用量」一行） | `ClaudeAccountDisplayNames.swift` 的 `hiddenIDs`/`updatingHidden`、`PanelView.swift` 卡片 `visible`；偏好键 `claudeAccountHiddenCards` | 只改 visible，不改用量归属、总量和菜单栏额度；总开关 showClaude 仍控制全部 Claude 卡 |
 | 仪表盘：腾讯系人民币；有用量无价钱时显示「未计费」 | `DashboardView.swift`、`Design.swift` 的 `StatBar` | |
 | 本地版不安装官方包 | `Updater.swift`：`localBuildUpdateAvailable` | |
 

@@ -286,6 +286,13 @@ class SwiftCustomizationTests(SourceGuard):
         self.assertInSource("settingsClaudeAccountNamesSection", "PanelView.swift")
         self.assertInSource("@AppStorage(ClaudeAccountDisplayNames.defaultsKey)", "PanelView.swift")
 
+    def test_claude_account_cards_can_be_hidden(self):
+        # 按账号隐藏卡片只影响 visible，不改用量归属与总量
+        self.assertInSource("@AppStorage(ClaudeAccountDisplayNames.hiddenDefaultsKey)", "PanelView.swift")
+        self.assertInSource('!ClaudeAccountDisplayNames.isHidden("claude", in: claudeAccountHiddenCards)', "PanelView.swift")
+        self.assertInSource('!ClaudeAccountDisplayNames.isHidden("claude-\\(name)", in: claudeAccountHiddenCards)', "PanelView.swift")
+        self.assertInSource("ClaudeAccountDisplayNames.updatingHidden(", "PanelView.swift")
+
     def test_cards_are_sorted_by_usage_including_extra_accounts(self):
         # 上游 v1.0.47 起自带按用量排序；本 fork 让它认得额外账号卡，默认账号卡只按默认账号的量排
         self.assertInSource("UsageCardOrdering.sorted", "PanelView.swift")

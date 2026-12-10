@@ -555,6 +555,8 @@
 "Claude 账号显示名" = "Noms d’affichage des comptes Claude";
 "默认账号" = "Compte par défaut";
 "留空使用原名称；仅修改本机显示名，不影响用量和账号登录。" = "Laissez vide pour utiliser le nom d’origine. Modifie uniquement les noms affichés sur ce Mac, sans affecter l’utilisation ni la connexion.";
+"在面板显示" = "Afficher dans le panneau";
+"关闭「在面板显示」只隐藏该账号的卡片，不影响用量统计和菜单栏。" = "Désactiver « Afficher dans le panneau » masque seulement la carte de ce compte, sans affecter les totaux ni la barre des menus.";
 "按 API 价估算；缺少完整明细时，周期首尾按 token 占比分摊" = "Estimé aux tarifs API ; les extrémités du cycle sont réparties selon les tokens si les détails complets manquent";
 "这个周期约花了 %@" = "Environ %@ sur ce cycle";
 "本周期已花" = "Ce cycle";

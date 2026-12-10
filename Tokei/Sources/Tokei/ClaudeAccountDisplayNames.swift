@@ -28,6 +28,28 @@ enum ClaudeAccountDisplayNames {
         return result
     }
 
+    /// 面板上隐藏的账号卡（卡片 ID 的 JSON 数组）。只影响展示，不参与用量归属和总量计算。
+    static let hiddenDefaultsKey = "claudeAccountHiddenCards"
+
+    static func hiddenIDs(in raw: String) -> Set<String> {
+        guard let data = raw.data(using: .utf8),
+              let ids = try? JSONDecoder().decode([String].self, from: data)
+        else { return [] }
+        return Set(ids)
+    }
+
+    static func isHidden(_ accountID: String, in raw: String) -> Bool {
+        hiddenIDs(in: raw).contains(accountID)
+    }
+
+    static func updatingHidden(_ raw: String, accountID: String, hidden: Bool) -> String {
+        var ids = hiddenIDs(in: raw)
+        if hidden { ids.insert(accountID) } else { ids.remove(accountID) }
+        guard let data = try? JSONEncoder().encode(ids.sorted()),
+              let result = String(data: data, encoding: .utf8) else { return raw }
+        return result
+    }
+
     /// Only enumerate directory names and login-marker existence; never open account files or credentials.
     static func localAccountIDs(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [String] {
         let children = (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []

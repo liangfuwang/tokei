@@ -74,6 +74,14 @@ struct LocalCustomizationsCheck {
         expect(names.names(in: aliases)["claude"]?.count == 64, "long names are capped")
         expect(stat.accountNames == ["acc2", "acc3"], "aliases never change account identity")
 
+        var hidden = names.updatingHidden("[]", accountID: "claude", hidden: true)
+        hidden = names.updatingHidden(hidden, accountID: "claude-acc2", hidden: true)
+        expect(names.isHidden("claude", in: hidden) && names.isHidden("claude-acc2", in: hidden), "hide accounts")
+        expect(!names.isHidden("claude-acc3", in: hidden), "other accounts stay visible")
+        hidden = names.updatingHidden(hidden, accountID: "claude", hidden: false)
+        expect(!names.isHidden("claude", in: hidden) && names.isHidden("claude-acc2", in: hidden), "unhide one account")
+        expect(names.hiddenIDs(in: "broken").isEmpty && names.hiddenIDs(in: "{}").isEmpty, "malformed hidden list shows all")
+
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
         do {
