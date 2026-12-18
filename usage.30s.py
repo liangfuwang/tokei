@@ -3152,6 +3152,91 @@ def _claude_session_owners(cache):
     return owners
 
 
+def _claude_account_identity(config_file):
+    """只读 .claude.json 的 oauthAccount：(accountUuid, organizationUuid)，均小写，缺失为 None。"""
+    data = _load_json(config_file, {})
+    account = data.get("oauthAccount") if isinstance(data, dict) else None
+    if not isinstance(account, dict):
+        return None, None
+    pick = lambda key: (account.get(key).lower()
+                        if isinstance(account.get(key), str) and account.get(key) else None)
+    return pick("accountUuid"), pick("organizationUuid")
+
+
+def _claude_session_owner_record(path):
+    """会话文件开头的 session-owner 记录 → (accountUuid, organizationUuid)；没有则 (None, None)。
+    只读文件前几行，不读全文。"""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for _ in range(5):
+                line = handle.readline()
+                if not line:
+                    break
+                if '"session-owner"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    break
+                if not isinstance(o, dict) or o.get("type") != "session-owner":
+                    break
+                low = lambda v: v.lower() if isinstance(v, str) and v else None
+                return low(o.get("accountUuid")), low(o.get("organizationUuid"))
+    except OSError:
+        pass
+    return None, None
+
+
+def _claude_unrecorded_session_owners(cache, paths, owners):
+    """history.jsonl 里没有的会话（如 `claude -p` / SDK 子进程，不写 history）按会话文件的
+    session-owner 记录认账号：accountUuid（缺失时退到 organizationUuid）恰好对上一个额外账号
+    .claude.json 的登录态才归它，否则仍归默认账号，不猜。返回 {会话: [[0, 账号名]]}。
+
+    只读会话文件开头和各账号 .claude.json；session-owner 原始记录按文件缓存，账号对照每次现算
+    （配置目录可能换登录）。"""
+    accounts = _claude_extra_accounts()
+    if not accounts:
+        return {}
+    idents = [(name,) + _claude_account_identity(os.path.join(path, ".claude.json"))
+              for name, path in accounts]
+    stored = cache.get("claude_session_owner_records")
+    if not isinstance(stored, dict):
+        stored = cache["claude_session_owner_records"] = {}
+    live = set()
+    out = {}
+    for path in paths:
+        rel = os.path.relpath(path, CLAUDE_DIR).split(os.sep)
+        if len(rel) != 2:            # 只看主会话文件 projects/<项目>/<会话>.jsonl
+            continue
+        sid = _claude_session_id(path)
+        if sid in owners:
+            continue
+        live.add(path)
+        record = stored.get(path)
+        if not isinstance(record, list):
+            try:
+                if os.path.getsize(path) == 0:
+                    continue
+            except OSError:
+                continue
+            record = list(_claude_session_owner_record(path))
+            stored[path] = record
+            cache["_dirty"] = True
+        account_uuid, org = (record + [None, None])[:2]
+        if account_uuid:
+            matches = [name for name, uuid, _org in idents if uuid == account_uuid]
+        elif org:
+            matches = [name for name, _uuid, acc_org in idents if acc_org == org]
+        else:
+            matches = []
+        if len(matches) == 1:
+            out[sid] = [[0, matches[0]]]
+    for path in [p for p in stored if p not in live]:
+        stored.pop(path, None)
+        cache["_dirty"] = True
+    return out
+
+
 def _claude_session_id(path):
     """projects/<项目>/<会话>.jsonl 或 projects/<项目>/<会话>/subagents/*.jsonl → 会话 ID。"""
     parts = os.path.relpath(path, CLAUDE_DIR).split(os.sep)
@@ -3251,6 +3336,10 @@ def scan_claude(bounds, cache):
         for path, entry in fc.items()
     }
     owners = _claude_session_owners(cache)
+    # 不写 history.jsonl 的会话（claude -p / SDK 子进程）按会话文件的 session-owner 补归属
+    unrecorded = _claude_unrecorded_session_owners(cache, list(fc.keys()), owners)
+    if unrecorded:
+        owners = {**owners, **unrecorded}
     owner_times = {}
     session_ids = {}
     account_days = {}   # 账号 -> 日 -> 用量；只是总量的子集，总量的算法不变
@@ -18873,18 +18962,12 @@ def _claude_account_organization(config_file):
 
 
 def _claude_desktop_quota_is_primary(org):
-    """桌面版额度是否属于默认账号。认不出组织 ID、或默认账号没有 OAuth 登录态时按默认账号处理；
-    属于额外账号（~/.claude-<name>）或别的账号时不算默认账号的。与 App 的 claudeDesktopOwner 同一口径。"""
+    """桌面版额度是否属于默认账号：只有组织 ID 与默认账号 .claude.json 的登录态对上才算。
+    认不出组织 ID、默认账号没有 OAuth 登录态、或属于额外/别的账号时都不算，不猜。
+    与 App 的 claudeDesktopOwner 同一口径。"""
     if not org:
-        return True
-    primary_org = _claude_account_organization(os.path.join(HOME, ".claude.json"))
-    if primary_org == org:
-        return True
-    if primary_org is not None:
         return False
-    return not any(
-        _claude_account_organization(os.path.join(path, ".claude.json")) == org
-        for _name, path in _claude_extra_accounts())
+    return _claude_account_organization(os.path.join(HOME, ".claude.json")) == org.lower()
 
 
 def _claude_quota_with_freshness(snapshot, now=None):

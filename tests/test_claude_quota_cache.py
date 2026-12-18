@@ -64,7 +64,9 @@ class ClaudeQuotaCacheTests(unittest.TestCase):
              mock.patch.object(USAGE, "CLAUDE_CACHE", str(Path(cache_dir) / "missing")), \
              mock.patch.object(USAGE, "CLAUDE_CACHE_DIRS", []), \
              mock.patch.object(USAGE, "CLAUDE_QUOTA_CACHE", str(state_file)), \
-             mock.patch.object(USAGE, "_zstd_decompress", side_effect=decoder):
+             mock.patch.object(USAGE, "_zstd_decompress", side_effect=decoder), \
+             mock.patch.object(USAGE, "_claude_desktop_quota_is_primary", return_value=True):
+            # 本地定制：认不出账号的桌面版额度不统计；这里只测扫描，账号归属由 test_local_customizations 覆盖
             return USAGE._scan_claude_plan_raw(now=self.now if now is None else now)
 
     def test_finds_entry_beyond_200_then_reuses_and_replaces_candidate(self):

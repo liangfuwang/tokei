@@ -250,10 +250,10 @@ final class DataLoader {
         return org.lowercased()
     }
 
-    /// 桌面版额度属于哪个账号。认不出组织 ID、或默认账号没有 OAuth 登录态时按默认账号处理（与旧行为一致）；
-    /// 默认账号的组织 ID 已知且对不上、也不是任何额外账号时，归为别的账号，哪张卡都不显示。
+    /// 桌面版额度属于哪个账号：每次按缓存里的组织 ID 对照各配置目录的登录态自动判断，不靠人工登记。
+    /// 只有恰好对上一个账号才归卡；认不出组织 ID、对不上任何账号、或对上多个账号时一律不统计（哪张卡都不显示），不猜。
     static func claudeDesktopOwner(org: String?, home: URL) -> ClaudeDesktopOwner {
-        guard let org = org?.lowercased() else { return .primary }
+        guard let org = org?.lowercased() else { return .other }
         let primaryOrg = claudeAccountOrganization(home.appendingPathComponent(".claude.json"))
         if primaryOrg == org { return .primary }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []
@@ -263,7 +263,7 @@ final class DataLoader {
             return claudeAccountOrganization(config) == org
         }
         if matches.count == 1 { return .extra(String(matches[0].dropFirst(".claude-".count))) }
-        return primaryOrg == nil && matches.isEmpty ? .primary : .other
+        return .other
     }
 
     private static func claudeQuotaDictionary(

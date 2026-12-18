@@ -59,14 +59,14 @@ class ClaudeDesktopQuotaOwnerTests(unittest.TestCase):
                 self.assertFalse(USAGE._claude_desktop_quota_is_primary(self.ORG_EXTRA))
                 self.assertFalse(USAGE._claude_desktop_quota_is_primary(
                     "99999999-9999-9999-9999-999999999999"))
-                self.assertTrue(USAGE._claude_desktop_quota_is_primary(None))
+                self.assertFalse(USAGE._claude_desktop_quota_is_primary(None))
 
-    def test_unknown_primary_login_keeps_old_behaviour(self):
-        # 默认账号没有 OAuth 登录态（只用桌面版的单账号用户）：桌面版额度照旧显示在主卡
+    def test_unknown_primary_login_is_not_guessed(self):
+        # 默认账号没有 OAuth 登录态：认不出桌面版是谁的，不统计，不再默认算到主卡
         with tempfile.TemporaryDirectory() as tmp:
             home = self._home(tmp, None, self.ORG_EXTRA)
             with mock.patch.object(USAGE, "HOME", str(home)):
-                self.assertTrue(USAGE._claude_desktop_quota_is_primary(
+                self.assertFalse(USAGE._claude_desktop_quota_is_primary(
                     "99999999-9999-9999-9999-999999999999"))
                 self.assertFalse(USAGE._claude_desktop_quota_is_primary(self.ORG_EXTRA))
 
@@ -253,6 +253,54 @@ class ClaudeExtraAccountTests(unittest.TestCase):
         self.assertEqual(owner("shared", 3500), "")      # 默认账号 3000 又接回
         self.assertEqual(owner("only-main", 5000), "")
 
+    def test_unrecorded_sessions_follow_session_owner_record(self):
+        # claude -p / SDK 子进程不写 history.jsonl：按会话文件开头的 session-owner 认账号，
+        # 只有 accountUuid（缺失时 organizationUuid）恰好对上一个额外账号才归它，否则仍归默认账号
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.make_home(tmp)
+            (home / ".claude-acc2" / ".claude.json").write_text(json.dumps({"oauthAccount": {
+                "accountUuid": "AAAA-2", "organizationUuid": "org-2"}}), encoding="utf-8")
+            (home / ".claude-acc3").mkdir()
+            (home / ".claude-acc3" / ".claude.json").write_text(json.dumps({"oauthAccount": {
+                "accountUuid": "aaaa-3", "organizationUuid": "org-3"}}), encoding="utf-8")
+            proj = home / ".claude" / "projects" / "-p"
+            proj.mkdir(parents=True)
+            owner_line = lambda sid, uuid, org: json.dumps({
+                "type": "session-owner", "accountUuid": uuid, "organizationUuid": org,
+                "sessionId": sid}) + "\n"
+            files = {
+                "sdk-acc2": owner_line("sdk-acc2", "aaaa-2", "org-x"),
+                "sdk-org3": owner_line("sdk-org3", None, "ORG-3"),
+                "sdk-main": owner_line("sdk-main", "main-uuid", "main-org"),
+                "only-acc2": owner_line("only-acc2", "aaaa-3", "org-3"),  # history 优先
+                "old-file": json.dumps({"type": "user", "sessionId": "old-file"}) + "\n",
+            }
+            for sid, text in files.items():
+                (proj / f"{sid}.jsonl").write_text(text, encoding="utf-8")
+            sub = proj / "sdk-acc2" / "subagents"
+            sub.mkdir(parents=True)
+            (sub / "agent-1.jsonl").write_text("{}\n", encoding="utf-8")
+            paths = [str(p) for p in proj.rglob("*.jsonl")]
+            cache = {}
+            with mock.patch.object(USAGE, "HOME", str(home)), \
+                 mock.patch.object(USAGE, "CLAUDE_DIR", str(home / ".claude" / "projects")):
+                owners = USAGE._claude_session_owners(cache)
+                extra = USAGE._claude_unrecorded_session_owners(cache, paths, owners)
+                self.assertEqual(extra, {"sdk-acc2": [[0, "acc2"]], "sdk-org3": [[0, "acc3"]]})
+                # 换登录后按新的登录态重新对照（原始记录有缓存，对照不缓存）
+                (home / ".claude-acc2" / ".claude.json").write_text("{}", encoding="utf-8")
+                self.assertEqual(USAGE._claude_unrecorded_session_owners(cache, paths, owners),
+                                 {"sdk-org3": [[0, "acc3"]]})
+        times = {}
+        merged = {**owners, **extra}
+        self.assertEqual(USAGE._claude_owner(merged, times, "sdk-acc2", 5000), "acc2")
+        self.assertEqual(USAGE._claude_owner(merged, times, "sdk-main", 5000), "")
+        self.assertEqual(USAGE._claude_owner(merged, times, "only-acc2", 5000), "acc2")
+
+    def test_scan_claude_uses_session_owner_for_unrecorded_sessions(self):
+        src = (ROOT / "usage.30s.py").read_text(encoding="utf-8")
+        self.assertIn("_claude_unrecorded_session_owners(cache, list(fc.keys()), owners)", src)
+
     def test_no_extra_accounts_means_no_split(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".claude").mkdir()
@@ -313,6 +361,10 @@ class SwiftCustomizationTests(SourceGuard):
         # Claude 桌面版可能登录的是额外账号：按缓存 URL 的组织 ID 对 .claude.json 认账号，不能一律算默认账号
         self.assertInSource("claudeCacheOrganization(data)", "DataLoader.swift")
         self.assertInSource("switch claudeDesktopOwner(org: state.snapshot?.org", "DataLoader.swift")
+        # 认不出账号就不统计，不兜底算主卡（2026-12-15 用户要求）
+        self.assertInSource("guard let org = org?.lowercased() else { return .other }", "DataLoader.swift")
+        self.assertNotIn("primaryOrg == nil && matches.isEmpty ? .primary",
+                         source("DataLoader.swift"))
         self.assertInSource("mergeDesktopQuota(desktop.quota, into: extras, account: desktop.name)",
                             "DataLoader.swift")
         self.assertInSource('environment["TOKEI_CLAUDE_QUOTA_JSON"] = nativeClaudeQuotaJSON() ?? "{}"',
