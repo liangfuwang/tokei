@@ -10,6 +10,7 @@ import { FaintDivider, ModelSection, ProjectsSection, ProviderModelSection } fro
 import { DashboardStyles } from "./dashboard/styles";
 import { rangeKeyFor, type DashboardPayload, type ModelCost, type WrappedPeriod } from "./dashboard/types";
 import { WrappedView } from "./dashboard/Wrapped";
+import YearEntry, { type OpenYear } from "./dashboard/year/Entry";
 
 /**
  * Grok Bot 的模型行跟着面板的额度数据走（usage.grok_bot.quota.usage），与额度卡片保持一致；
@@ -43,7 +44,18 @@ function grokBotModels(usage: Usage | null, period: WrappedPeriod, base: ModelCo
   });
 }
 
-export default function DashboardPage() {
+// A new usage snapshot invalidates each period once, even across page visits.
+const requestedPeriods = new WeakMap<Usage, Set<WrappedPeriod>>();
+function loadPeriod(period: WrappedPeriod, usage: Usage | null) {
+  if (!usage) return loadDashboard(period);
+  const periods = requestedPeriods.get(usage) ?? new Set<WrappedPeriod>();
+  const changed = !periods.has(period);
+  periods.add(period);
+  requestedPeriods.set(usage, periods);
+  loadDashboard(period, changed);
+}
+
+export default function DashboardPage({ onOpenYear }: { onOpenYear: OpenYear }) {
   const { usage } = useUsageStore();
   usePrefsVersion();
   const dashboardVersion = useDashboardVersion();
@@ -58,21 +70,22 @@ export default function DashboardPage() {
     if (payload) setBase(payload);
   }, [dashboardVersion, period]);
 
-  // 打开时和每次主刷新完成后强制重载：账号 Provider 的模型天数由主刷新写入，
+  // 每次主刷新完成后重载：账号 Provider 的模型天数由主刷新写入，
   // 跟着重算才能和额度卡片对得上（Mac 版 onReceive(store.$usage)）。
   useEffect(() => {
-    loadDashboard(periodRef.current, true);
+    loadPeriod(periodRef.current, usage);
   }, [usage]);
 
   const changePeriod = (next: WrappedPeriod) => {
     setPeriod(next);
-    loadDashboard(next);
+    loadPeriod(next, usage);
   };
 
   if (!base) {
     return (
       <>
         <DashboardStyles />
+        <YearEntry open={onOpenYear} />
         <div style={{ height: 200, display: "grid", placeItems: "center" }}>
           <span className="spinner" />
         </div>
@@ -88,6 +101,7 @@ export default function DashboardPage() {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
       <DashboardStyles />
+      <YearEntry open={onOpenYear} known={base.wrapped_years} />
       {wrapped.total_tokens > 0 && <WrappedView data={wrapped} period={period} onPeriodChange={changePeriod} />}
       {models.length > 0 && (
         <>

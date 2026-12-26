@@ -66,6 +66,73 @@ class CodexQuotaValuesTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def test_three_day_old_active_week_is_stale_until_a_real_reading_arrives(self):
+        now = 1_800_000_000
+        limits = {"secondary": {"used_percent": 56, "resets_at": now + 86400}}
+        old = USAGE._codex_quota_values(limits, now, updated=now - 3 * 86400)
+        self.assertEqual(old["pw"], 56)
+        self.assertTrue(old["pw_stale"])
+        self.assertFalse(old["p5_stale"])
+        self.assertFalse(USAGE._codex_quota_values(limits, now, updated=now - 3600)["pw_stale"])
+        fresh = {"secondary": {"used_percent": 6, "resets_at": now + 6 * 86400}}
+        current = USAGE._codex_quota_values(fresh, now, updated=now)
+        self.assertEqual(current["pw"], 6)
+        self.assertFalse(current["pw_stale"])
+
+    def test_monthly_only_workspace_limit_is_remaining_and_never_a_weekly_or_5h_reading(self):
+        now, reset = 1_800_000_000, 1_801_000_000
+        for unit in ("credit", "usd", None):
+            details = {"limit": "5000", "used": "650", "remaining_percent": 87, "reset_at": reset}
+            if unit:
+                details["unit"] = unit
+            limits = USAGE._codex_live_to_limits({"plan_type": "enterprise", "rate_limit": None,
+                "spend_control": {"individual_limit": details, "reached": False}})
+            self.assertTrue(USAGE._codex_limits_have_active_window(limits, now))
+            self.assertNotIn("5000", json.dumps(limits))
+            self.assertNotIn("650", json.dumps(limits))
+            self.assertEqual(USAGE._codex_week_slot(limits), (None, None))
+            values = USAGE._codex_quota_values(limits, now, updated=now)
+            self.assertIsNone(values["p5"])
+            self.assertIsNone(values["pw"])
+            self.assertEqual(values["monthly_quota"],
+                             {"remaining": 87, "reset": reset, "below_one": False, "stale": False})
+            synced = USAGE._sync_safe_usage_payload({"codex": values})["codex"]
+            self.assertNotIn("monthly_quota", synced)
+            self.assertIn("monthly_quota", values)
+            for at, read in ((reset, reset - 10), (now, now - 3 * 86400)):
+                old = USAGE._codex_quota_values(limits, at, consumed={"p5": 0, "pw": 0}, updated=read)
+                self.assertTrue(old["monthly_quota"]["stale"])
+                self.assertEqual(old["monthly_quota"]["remaining"], 87)
+
+    def test_monthly_log_snapshot_alongside_two_independent_limits(self):
+        data = {"limit_id": "codex", "plan_type": "enterprise",
+                "primary": {"window_minutes": 300, "used_percent": 20, "resets_at": 1000},
+                "secondary": {"window_minutes": 10080, "used_percent": 23, "resets_at": 2000},
+                "individual_limit": {"unit": "usd", "limit": "500", "used": "499.99",
+                                     "remaining_percent": 0, "resets_at": 3000},
+                "spend_control_reached": False}
+        usage = USAGE._codex_quota_values(data, now_epoch=100)
+        self.assertEqual((usage["p5"], usage["pw"]), (20, 23))
+        self.assertEqual(usage["monthly_quota"],
+                         {"remaining": 0, "below_one": True, "reset": 3000, "stale": False})
+        data["spend_control_reached"] = True
+        self.assertFalse(USAGE._codex_quota_values(data, 100)["monthly_quota"]["below_one"])
+        for days in (28, 29, 30, 31):
+            monthly = {"window_minutes": days * 1440, "used_percent": 13, "resets_at": 3000}
+            for name in ("primary", "secondary"):
+                result = USAGE._codex_quota_values({name: monthly}, now_epoch=100)
+                self.assertEqual(result["monthly_quota"]["remaining"], 87)
+                self.assertIsNone(result["p5"])
+                self.assertIsNone(result["pw"])
+
+    def test_skip_unlimited_missing_and_malformed_workspace_limits(self):
+        for patch in ({"unit": "other"}, {"limit": "unlimited"}, {"remaining_percent": -1},
+                      {"remaining_percent": 101}, {"remaining_percent": False}, {"remaining_percent": None},
+                      {"reset_at": "bad"}, {"reset_at": -1}):
+            item = {"remaining_percent": 87, "unit": "credit", "reset_at": 1800000000, **patch}
+            self.assertIsNone(USAGE._codex_live_to_limits({"spend_control": {"individual_limit": item}}))
+        self.assertIsNone(USAGE._codex_live_to_limits({"plan_type": "enterprise"}))
+
     def test_legacy_primary_5h_secondary_week(self):
         limits = {
             "primary": {"used_percent": 25.0, "window_minutes": 300, "resets_at": 200},
@@ -145,7 +212,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             response = _Response(payload, url="https://example.com/usage")
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", return_value=response):
+                    mock.patch("urllib.request.OpenerDirector.open", return_value=response):
                 self.assertIsNone(USAGE.fetch_codex_live_limits())
 
     def test_live_quota_uses_initial_request_only_credentials(self):
@@ -170,7 +237,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             opener = mock.Mock(return_value=_Response(payload))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", opener):
+                    mock.patch("urllib.request.OpenerDirector.open", opener):
                 limits, _, _ = USAGE.fetch_codex_live_limits()
 
         request = opener.call_args.args[0]
@@ -210,7 +277,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             }))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen") as opener:
+                    mock.patch("urllib.request.OpenerDirector.open") as opener:
                 cached_limits, plan, fetched_at = USAGE.fetch_codex_live_limits()
 
         opener.assert_not_called()
@@ -274,7 +341,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             }))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+                    mock.patch("urllib.request.OpenerDirector.open", side_effect=OSError("offline")):
                 self.assertIsNone(USAGE.fetch_codex_live_limits())
 
     def test_newer_local_snapshot_wins_over_stale_official_cache(self):
@@ -319,7 +386,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             }))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen") as opener:
+                    mock.patch("urllib.request.OpenerDirector.open") as opener:
                 cached_limits, plan, fetched_at = USAGE.fetch_codex_live_limits()
 
         opener.assert_not_called()
@@ -402,7 +469,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             opener = mock.Mock(return_value=_Response(fresh_payload))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", opener):
+                    mock.patch("urllib.request.OpenerDirector.open", opener):
                 limits, plan, fetched_at = USAGE.fetch_codex_live_limits()
 
         opener.assert_called_once()
@@ -455,7 +522,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             opener = mock.Mock(return_value=_Response(fresh_payload))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", opener):
+                    mock.patch("urllib.request.OpenerDirector.open", opener):
                 limits, plan, fetched_at = USAGE.fetch_codex_live_limits()
 
         opener.assert_called_once()
@@ -542,7 +609,7 @@ class CodexScanFreshnessTests(unittest.TestCase):
             "year": day.replace(month=1, day=1),
         }
 
-    def scan(self, tmp):
+    def scan(self, tmp, live=None):
         limits = {
             "limit_id": "codex",
             "plan_type": "pro",
@@ -565,8 +632,89 @@ class CodexScanFreshnessTests(unittest.TestCase):
         with mock.patch.object(USAGE, "CODEX_DIR", tmp), \
                 mock.patch.object(USAGE, "CODEX_ARCHIVED_DIR",
                                   str(Path(tmp) / "archived_sessions")), \
-                mock.patch.object(USAGE, "fetch_codex_live_limits", return_value=None):
+                mock.patch.object(USAGE, "fetch_codex_live_limits", return_value=live):
             return USAGE.scan_codex(self.bounds(), {"v": USAGE._SCAN_CACHE_VERSION})
+
+    def test_current_limits_and_plan_always_come_from_the_same_snapshot(self):
+        live = {"primary": {"used_percent": 10, "window_minutes": 10080, "resets_at": self.RESET}}
+        for plan, expected in [("promax", "promax"), ("prolite", "prolite"), (None, None), (42, None)]:
+            with self.subTest(plan=plan), tempfile.TemporaryDirectory() as tmp:
+                result = self.scan(tmp, (live, plan, self.RESET))
+                self.assertEqual(result["plan"], expected)
+                self.assertEqual(result["limits"]["primary"]["used_percent"], 10)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.scan(tmp, (dict(live, plan_type="promax"), None, self.RESET))["plan"],
+                             "promax")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.scan(tmp, (live, "promax", self.RESET - 7200))["plan"], "pro")
+
+    def test_week_replay_needs_fresh_evidence_and_preserves_new_deadlines(self):
+        at = self.RESET - 600
+        def stamp(seconds):
+            return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+        def limits(used, reset):
+            return {"plan_type": "pro", "primary": {"window_minutes": 10080,
+                    "resets_at": reset, "used_percent": used}}
+        for used, offset, expected in [(100, -86400, 0), (0, 90, 0), (1, 90, 1), (2, 0, 2)]:
+            reset = self.RESET + 86400
+            source = limits(used, reset + offset)
+            entry = {"limits": source, "limits_ts": stamp(at), "week_since": stamp(at - 500),
+                     "plan": "pro"}
+            live = (limits(0 if offset else 25, reset), "pro", at - 20)
+            chosen, observed = USAGE._codex_resolve_week(entry, [], live, at)
+            self.assertEqual(chosen["primary"]["used_percent"], expected)
+            self.assertEqual(observed, at if expected == used else at - 20)
+            self.assertEqual(source["primary"]["used_percent"], used)
+            self.assertEqual(USAGE._codex_resolve_week(entry, [], (*live[:2], at - 400), at), (source, at))
+
+    def test_two_resumed_sessions_preserve_a_third_refill_and_new_five_hour_window(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                mock.patch.object(USAGE, "CODEX_ARCHIVED_DIR", str(Path(tmp, "archive"))):
+            def write(name, minute, used, reset):
+                limits = {"limit_id": "codex", "plan_type": "pro",
+                          "primary": {"window_minutes": 300, "used_percent": 0 if minute == 8 else 99,
+                                      "resets_at": self.RESET + minute * 60},
+                          "secondary": {"window_minutes": 10080, "used_percent": used, "resets_at": reset}}
+                with Path(tmp, "rollout-" + name + ".jsonl").open("a") as out:
+                    out.write(self.token_count(1, minute, (10, 0, 1, 0), (10, 0, 1, 0), limits) + "\n")
+            write("a", 1, 100, self.RESET)
+            write("b", 2, 100, self.RESET)
+            write("fresh", 6, 0, self.RESET + 86400)
+            write("a", 7, 100, self.RESET)
+            write("b", 8, 100, self.RESET)
+            result = USAGE.scan_codex(self.bounds(), {}, local_only=True)
+            slots = USAGE._codex_quota_values(result["limits"], now_epoch=0)
+            self.assertEqual((slots["pw"], slots["rw"]), (0, self.RESET + 86400))
+            self.assertEqual((slots["p5"], slots["r5"]), (0, self.RESET + 480))
+            write("b", 14, 100, self.RESET)
+            older = USAGE.scan_codex(self.bounds(), {}, local_only=True)
+            self.assertEqual(older["limits"]["secondary"]["used_percent"], 100)
+
+    def test_resumed_session_cannot_replay_an_older_week_or_a_stale_percentage(self):
+        def row(minute, used, reset):
+            return self.token_count(1, minute, (100, 80, 10, 4), (100, 80, 10, 4),
+                                    {"limit_id": "codex", "plan_type": "pro",
+                                     "primary": {"window_minutes": 10080, "used_percent": used,
+                                                 "resets_at": reset}})
+        reset = self.RESET + 86400
+        for old, current, old_reset, expected in [
+                (100, 0, self.RESET, 0), (76, 78, reset, 78),
+                (0, 2, reset + 86400, 0), (0, 2, reset, 0), (80, 78, reset, 80)]:
+            with self.subTest(old=old, current=current, reset=old_reset), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                    mock.patch.object(USAGE, "CODEX_ARCHIVED_DIR", str(Path(tmp, "archive"))):
+                cache = {"v": USAGE._SCAN_CACHE_VERSION}
+                resumed = Path(tmp, "rollout-resumed.jsonl")
+                resumed.write_text(row(1, old, old_reset) + "\n")
+                Path(tmp, "rollout-active.jsonl").write_text(row(6, current, reset) + "\n")
+                first = USAGE.scan_codex(self.bounds(), cache, local_only=True)
+                with resumed.open("a") as handle:
+                    handle.write(row(7, old, old_reset) + "\n")
+                result = USAGE.scan_codex(self.bounds(), cache, local_only=True)
+                self.assertEqual(result["limits"]["primary"]["used_percent"], expected)
+                if expected == current:
+                    self.assertEqual(result["limits_updated"], first["limits_updated"])
 
     def test_scan_reports_reading_time_and_usage_since_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -655,7 +803,7 @@ class CodexCustomProviderTests(unittest.TestCase):
             "plan": "pro",
         }))
         opener = mock.Mock(side_effect=AssertionError("should not call API"))
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             self.assertIsNone(USAGE.fetch_codex_live_limits())
         self.assertFalse(self.quota_cache_path.exists())
 
@@ -672,7 +820,7 @@ class CodexCustomProviderTests(unittest.TestCase):
             "cards": {"count": 1, "expires": [now + 86400], "updated": now - 60},
         }))
         opener = mock.Mock(side_effect=AssertionError("should not call API"))
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             cards = USAGE.fetch_codex_reset_cards(now_epoch=now)
         self.assertEqual(cards["count"], 1)
         self.assertEqual(cards["expires"], [now + 86400])

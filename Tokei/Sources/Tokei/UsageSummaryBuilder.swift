@@ -4,6 +4,7 @@ import Foundation
 struct UsageToolVisibility: Equatable {
     var claude = true
     var codex = true
+    var skydive = true
     var gemini = true
     var cursor = true
     var zed = true
@@ -19,6 +20,7 @@ struct UsageToolVisibility: Equatable {
     var hermes = true
     var zcode = true
     var mimocode = true
+    var deveco = true
     var openclaw = true
     var pi = true
     var primeAgent = true
@@ -29,13 +31,14 @@ struct UsageToolVisibility: Equatable {
     var opencode = true
     var qwencode = true
     var kimicode = true
+    var muse = false
     var musecode = true
     var cmdcode = true
     var copilot = true
     var devin = true
     var minimax = true
 
-    static let allVisible = UsageToolVisibility()
+    static let allVisible = UsageToolVisibility(muse: true)
 }
 
 /// Pure summary builder for copy/share payloads.
@@ -58,8 +61,11 @@ enum UsageSummaryBuilder {
         /// Cache hit percent 0–100 when available.
         var hit: Double?
         var extra: String?
+        var estimatedTPS: Double? = nil
+        var ttft: Double? = nil
         /// Activity-only headline, including a valid zero for the selected period.
         var activityLabel: String? = nil
+        var activityValue: String? = nil
         var sourceCaption: String? = nil
 
         var isEmpty: Bool {
@@ -220,7 +226,7 @@ enum UsageSummaryBuilder {
         if visibility.cursor, let r = usage.cursor.usage?.ranges.get(range) {
             let total = r.totalTokens
             let line = Line(
-                id: "cursor", name: "Cursor",
+                id: "cursor", name: L("Grok Build 账号"),
                 cost_cny: (r.cost_cny ?? 0) > 0 ? r.cost_cny : nil,
                 cost: r.cost > 0 ? r.cost : nil,
                 tokens: total > 0 ? total : nil,
@@ -257,17 +263,19 @@ enum UsageSummaryBuilder {
         }
         if visibility.grok {
             let r = usage.grok.ranges.get(range)
-            let tokens = r.usage_available ? (r.in + r.out + r.cr + r.reason) : r.tokens
+            // Without usage_available, legacy r.tokens is just a context snapshot.
+            let components = r.in + r.out + r.cr + r.cw + r.reason
+            let tokens = r.usage_available ? (components > 0 ? components : r.tokens) : nil
             let sessions = max(r.sessions, r.usage_sessions)
             let line = Line(
-                id: "grok", name: "Grok",
+                id: "grok", name: "Grok Build CLI",
                 cost: r.cost > 0 ? r.cost : nil,
                 tokens: tokens, sessions: sessions,
                 calls: r.usage_calls > 0 ? r.usage_calls : nil,
                 input: r.usage_available ? r.in : nil,
                 output: r.usage_available ? r.out : nil,
                 cacheRead: r.usage_available ? r.cr : nil,
-                cacheWrite: nil,
+                cacheWrite: r.usage_available && r.cw > 0 ? r.cw : nil,
                 reason: r.usage_available && r.reason > 0 ? r.reason : nil,
                 hit: r.usage_available && r.hit > 0 ? r.hit : nil,
                 extra: nil
@@ -297,6 +305,16 @@ enum UsageSummaryBuilder {
                 extra: r.turns > 0 ? L("%@ 条消息", r.turns) : nil
             )
             if !line.isEmpty { lines.append(line) }
+        }
+        if visibility.skydive && usage.skydive.hasActivity {
+            let r = usage.skydive.get(range)
+            lines.append(Line(
+                id: "skydive", name: "Skydive", cost: nil, tokens: nil, sessions: r.sessions,
+                calls: nil, input: nil, output: nil, cacheRead: nil, cacheWrite: nil,
+                reason: nil, hit: nil, extra: nil,
+                activityLabel: L("%@ · 本机会话时长", range.label), activityValue: r.duration,
+                sourceCaption: L("%@ 会话 · %@ 个新建任务", r.sessions, r.tasks)
+            ))
         }
         if visibility.doubaoWork && usage.doubaoWork.hasActivity {
             lines.append(Line(
@@ -353,6 +371,9 @@ enum UsageSummaryBuilder {
         if visibility.mimocode {
             appendTokenTool(&lines, id: "mimocode", name: "MiMoCode", range: usage.mimocode.ranges.get(range))
         }
+        if visibility.deveco {
+            appendTokenTool(&lines, id: "deveco", name: "DevEco Code", range: usage.deveco.ranges.get(range))
+        }
         if visibility.openclaw {
             let r = usage.openclaw.ranges.get(range)
             let line = Line(
@@ -398,6 +419,15 @@ enum UsageSummaryBuilder {
             // 卡片刻意不显示 Kimi 的成本,分享图里也不能凭空冒出来一个数。
             appendTokenTool(&lines, id: "kimicode", name: "Kimi Code",
                             range: usage.kimicode.ranges.get(range), includesCost: false)
+        }
+        if visibility.muse {
+            let r = usage.muse.get(range)
+            if r.count > 0 {
+                lines.append(Line(id: "muse", name: "Muse", cost: nil, tokens: r.tokens,
+                                  sessions: nil, calls: r.count, input: r.input, output: r.output,
+                                  cacheRead: nil, cacheWrite: nil, reason: nil, hit: nil,
+                                  extra: nil, estimatedTPS: r.speed_count > 0 ? r.tps : nil, ttft: r.ttft))
+            }
         }
         if visibility.musecode {
             appendTokenTool(&lines, id: "musecode", name: "Muse Code",
@@ -450,7 +480,7 @@ enum UsageSummaryBuilder {
         reasonIncludedInOutput: Bool = false
     ) {
         let outputOnly = id == "copilot"
-        let includesCost = includesCost && !outputOnly
+        let includesCost = includesCost && !outputOnly && (id != "deveco" || r.hasRecordedCost)
         let total = outputOnly ? r.out + r.reason : r.in + r.out + r.cr + r.cw + (reasonIncludedInOutput ? 0 : r.reason)
         if outputOnly && total == 0 && r.sessions == 0 && r.credits == 0 { return }
         let extra = outputOnly ? L("仅输出") + (r.credits > 0 ? " · \(Fmt.credits(r.credits)) Premium Requests" : "") : includesCredits && r.credits > 0
@@ -458,7 +488,7 @@ enum UsageSummaryBuilder {
         let line = Line(
             id: id, name: name, cost_cny: includesCost ? r.cost_cny : nil,
             cost: includesCost ? r.cost : nil,
-            tokens: total, sessions: r.sessions, calls: nil,
+            tokens: total, sessions: r.sessions, calls: id == "kimicode" && r.requests > 0 ? r.requests : nil,
             input: outputOnly ? nil : r.in, output: r.out, cacheRead: outputOnly ? nil : r.cr, cacheWrite: outputOnly ? nil : r.cw,
             reason: r.reason > 0 ? r.reason : nil,
             hit: !outputOnly && r.hit > 0 ? r.hit : nil, extra: extra
@@ -469,7 +499,7 @@ enum UsageSummaryBuilder {
     private static func formatLine(_ line: Line) -> String {
         var parts: [String] = []
         if let label = line.activityLabel {
-            parts.append("\(Fmt.human(line.sessions ?? 0)) \(label)")
+            parts.append("\(line.activityValue ?? Fmt.human(line.sessions ?? 0)) \(label)")
             if let caption = line.sourceCaption { parts.append(caption) }
             return "\(line.name)  " + parts.joined(separator: " · ")
         }
@@ -485,6 +515,8 @@ enum UsageSummaryBuilder {
         if let calls = line.calls, calls > 0 {
             parts.append(L("%@ 次调用", calls))
         }
+        if let speed = line.estimatedTPS { parts.append(Fmt.tps(speed, estimated: true)) }
+        if let ttft = line.ttft { parts.append(L("TTFT 中位数") + " " + Fmt.seconds(ttft)) }
         if let extra = line.extra, !extra.isEmpty {
             parts.append(extra)
         }

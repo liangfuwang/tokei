@@ -47,6 +47,7 @@ enum UsageCardOrdering {
         case "copilot":
             let r = u.copilot.ranges.get(range)
             return r.out + r.reason
+        case "muse": return u.muse.get(range).tokens
         case "musecode":
             let r = u.musecode.ranges.get(range)
             return r.in + r.out + r.cr + r.cw
@@ -56,6 +57,7 @@ enum UsageCardOrdering {
         switch id {
         case "zcode": r = u.zcode.ranges.get(range)
         case "mimocode": r = u.mimocode.ranges.get(range)
+        case "deveco": r = u.deveco.ranges.get(range)
         case "pi": r = u.pi.ranges.get(range)
         case "prime_agent": r = u.prime_agent.ranges.get(range)
         case "workbuddy": r = u.workbuddy.ranges.get(range)

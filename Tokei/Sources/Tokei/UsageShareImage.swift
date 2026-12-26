@@ -124,13 +124,14 @@ enum UsageShareImage {
         case "Claude Code": return Theme.claude
         case "Codex", "Luna Reserve": return Theme.codex
         case "Gemini": return Theme.gemini
-        case "Cursor": return Theme.cursor
+        case "Cursor", L("Grok Build 账号"): return Theme.cursor
         case "z.ai", "z.ai / GLM": return Theme.zai
         case "Zed": return Theme.zed
         case "Sub2API": return Theme.sub2api
-        case "Grok": return Theme.grok
+        case "Grok", "Grok Build CLI": return Theme.grok
         case "Grok Bot": return Theme.grokBot
         case "Doubao Work": return Theme.doubaoWork
+        case "Skydive": return Theme.skydive
         case "Qoder Desktop": return Theme.qoder
         case "QoderWork": return Theme.qoderwork
         case "Qoder CLI": return Theme.qodercli
@@ -138,6 +139,7 @@ enum UsageShareImage {
         case "Hermes": return Theme.hermes
         case "ZCode": return Theme.zcode
         case "MiMoCode": return Theme.mimocode
+        case "DevEco Code": return Theme.deveco
         case "OpenClaw": return Theme.openclaw
         case "Pi": return Theme.pi
         case "WorkBuddy": return Theme.workbuddy
@@ -146,6 +148,7 @@ enum UsageShareImage {
         case "OpenCode": return Theme.opencode
         case "Qwen Code": return Theme.qwencode
         case "Kimi Code": return Theme.kimicode
+        case "Muse": return Theme.muse
         case "Muse Code": return Theme.musecode
         case "Command Code": return Theme.cmdcode
         case "GitHub Copilot": return Theme.copilot
@@ -341,8 +344,7 @@ private func nativeToolCard(
     let tint = UsageShareImage.tint(for: line.name)
     return VStack(alignment: .leading, spacing: 10) {
         HStack(spacing: 7) {
-            Circle().fill(tint.gradient).frame(width: 8, height: 8)
-                .shadow(color: tint.opacity(0.55), radius: 3)
+            ToolCardMarker(toolID: line.id, tint: tint)
             Text(line.name)
                 .font(.system(size: compact ? 13 : 14, weight: .bold))
                 .foregroundStyle(Theme.tPrimary)
@@ -357,7 +359,7 @@ private func nativeToolCard(
         }
 
         if let label = line.activityLabel {
-            CostHeadline(value: Fmt.human(line.sessions ?? 0), caption: label, tint: tint)
+            CostHeadline(value: line.activityValue ?? Fmt.human(line.sessions ?? 0), caption: label, tint: tint)
         } else if let tokens = line.tokens, tokens > 0 {
             CostHeadline(value: Fmt.human(tokens), caption: line.id == "copilot" ? L("仅输出") : L("%@ 总量", rangeLabel), tint: tint)
         } else if let calls = line.calls, calls > 0 {
@@ -369,8 +371,8 @@ private func nativeToolCard(
             alignment: .leading,
             spacing: 8
         ) {
-            if let cost = line.cost, cost > 0 || (line.cost_cny ?? 0) > 0 {
-                MetricCell(icon: "dollarsign.circle", label: L("≈成本"),
+            if let cost = line.cost, line.id == "deveco" || cost > 0 || (line.cost_cny ?? 0) > 0 {
+                MetricCell(icon: "dollarsign.circle", label: line.id == "deveco" ? L("已记录费用") : L("≈成本"),
                            value: nativeMoney(cost, line.cost_cny), tint: tint)
             }
             if let extra = line.extra, !extra.isEmpty, line.id != "copilot" || extra.contains(" Premium Requests") {
@@ -378,7 +380,7 @@ private func nativeToolCard(
                            value: line.id == "copilot" ? extra.replacingOccurrences(of: L("仅输出") + " · ", with: "").replacingOccurrences(of: " Premium Requests", with: "") : extra.replacingOccurrences(of: " Credits", with: ""), tint: tint)
             }
             if let hit = line.hit, hit > 0 {
-                RingMetricCell(value: hit, label: "Cache Hit", tint: tint)
+                RingMetricCell(value: hit, label: L("缓存命中"), tint: tint)
             }
             if let input = line.input, input > 0 {
                 MetricCell(icon: "arrow.down", label: L("输入"), value: Fmt.human(input), tint: tint)
@@ -396,8 +398,16 @@ private func nativeToolCard(
             if let reason = line.reason, reason > 0 {
                 MetricCell(icon: "brain", label: L("推理"), value: Fmt.human(reason), tint: tint)
             }
+            if let speed = line.estimatedTPS {
+                MetricCell(icon: "speedometer", label: L("平均输出速度"),
+                           value: Fmt.tps(speed, estimated: true), tint: tint)
+            }
+            if let ttft = line.ttft {
+                MetricCell(icon: "timer", label: L("TTFT 中位数"), value: Fmt.seconds(ttft), tint: tint)
+            }
             if let calls = line.calls, calls > 0 {
-                MetricCell(icon: "waveform", label: L("调用"), value: "\(calls)", tint: tint)
+                MetricCell(icon: "waveform", label: line.id == "muse" ? L("响应") : L("调用"),
+                           value: "\(calls)", tint: tint)
             }
             if let extra = line.extra, !extra.isEmpty {
                 if extra.contains("Credits") {
@@ -420,6 +430,12 @@ private func nativeToolCard(
     .background(
         RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
             .fill(Color.black.opacity(0.28))
+            .overlay {
+                if line.id == "muse" {
+                    RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                        .fill(Theme.museWash)
+                }
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                     .strokeBorder(

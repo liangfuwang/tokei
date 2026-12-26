@@ -19,10 +19,18 @@ SCRIPT = Path(os.environ.get("TOKEI_SMOKE_COLLECTOR", ROOT / "usage.30s.py")).re
 PROJECT = "C:\\Users\\dev\\演示项目"
 
 
+def _today_stamp(now, minutes_ago):
+    # The first fixture is 20 minutes old. Compress the timeline just after
+    # midnight so both cumulative Codex readings count toward today's totals.
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    span = min(timedelta(minutes=20), now - midnight)
+    return (now - span * minutes_ago / 20).isoformat()
+
+
 def _claude_records(now):
     records = []
     for i, (inp, out, cr, cw) in enumerate(((1200, 300, 40_000, 2_000), (800, 150, 42_000, 0))):
-        stamp = (now - timedelta(minutes=10 - i)).isoformat()
+        stamp = _today_stamp(now, 10 - i)
         records.append({
             "type": "user", "timestamp": stamp, "uuid": f"u{i}", "parentUuid": None,
             "cwd": PROJECT, "message": {"role": "user", "content": "帮我看看这个函数 ⚡"},
@@ -41,7 +49,7 @@ def _claude_records(now):
 
 def _codex_lines(now):
     def event(minutes, kind, payload):
-        return json.dumps({"timestamp": (now - timedelta(minutes=minutes)).isoformat(),
+        return json.dumps({"timestamp": _today_stamp(now, minutes),
                            "type": kind, "payload": payload}, ensure_ascii=False)
 
     def usage(total):
@@ -61,6 +69,17 @@ def _codex_lines(now):
     ]
 
 
+class SmokeTimelineTests(unittest.TestCase):
+    def test_early_run_keeps_both_providers_in_today(self):
+        for now in (datetime(2026, 12, 19, 0, 0, 1), datetime(2026, 12, 19, 0, 17, 53)):
+            with self.subTest(now=now):
+                claude = _claude_records(now)
+                codex = [json.loads(line) for line in _codex_lines(now)]
+                stamps = [datetime.fromisoformat(row["timestamp"]) for row in claude + codex]
+                self.assertTrue(all(at.date() == now.date() and at <= now for at in stamps))
+                self.assertLess(stamps[-2], stamps[-1])
+
+
 class CrossPlatformSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -77,7 +96,15 @@ class CrossPlatformSmokeTests(unittest.TestCase):
         day = now.strftime("%Y/%m/%d").split("/")
         codex = home / ".codex" / "sessions" / day[0] / day[1] / day[2] / "rollout-smoke.jsonl"
         codex.parent.mkdir(parents=True)
-        rollout = "\n".join(_codex_lines(now)) + "\n"
+        lines = _codex_lines(now)
+        final = json.loads(lines[-1])
+        final["payload"]["rate_limits"] = {
+            "limit_id": "codex", "plan_type": "enterprise", "spend_control_reached": False,
+            "individual_limit": {"unit": "credit", "limit": "5000", "used": "650",
+                                 "remaining_percent": 87, "resets_at": int(now.timestamp()) + 86400},
+        }
+        lines[-1] = json.dumps(final)
+        rollout = "\n".join(lines) + "\n"
         if os.environ.get("TOKEI_SMOKE_COMPRESSED_CODEX") == "1":
             compressed = subprocess.check_output(["zstd", "-q", "-c"], input=rollout.encode("utf-8"), timeout=10)
             codex.with_suffix(".jsonl.zst").write_bytes(compressed)
@@ -126,13 +153,18 @@ class CrossPlatformSmokeTests(unittest.TestCase):
             self.assertEqual(claude["cr"], 82_000)
             self.assertEqual(claude["cw"], 2_000)
             self.assertEqual([m["name"] for m in claude["models"]], ["Opus 5.5"])
+            self.assertEqual(payload["codex"]["monthly_quota"]["remaining"], 87)
+            self.assertIsNone(payload["codex"]["p5"])
+            self.assertIsNone(payload["codex"]["pw"])
             codex = payload["codex"]["ranges"]["today"]
             self.assertEqual((codex["in"], codex["cached"], codex["out"]), (2000, 7000, 900))
             self.assertEqual([m["name"] for m in codex["models"]], ["GPT-6 Sol"])
 
         snapshot = self.sync_dir / "smoke-pc.json"
         self.assertTrue(snapshot.is_file(), "同步快照没写出来")
-        json.loads(snapshot.read_text(encoding="utf-8"))
+        peer = json.loads(snapshot.read_text(encoding="utf-8"))
+        self.assertNotIn("monthly_quota", peer["codex"])
+        self.assertNotIn("individual_limit", peer["codex"])
         self.assertTrue((self.home / ".tokei" / "ledger.json").is_file(), "账本没落盘")
 
     def test_projects_keep_windows_style_working_directories(self):

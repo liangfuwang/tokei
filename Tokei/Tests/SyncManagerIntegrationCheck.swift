@@ -59,6 +59,7 @@ private enum SyncManagerIntegrationCheck {
         try testPeerClaudeQuotaIsReplacedAsOneGroup()
         try testPeerClaudeQuotaTieBreakAndMultiplePeers()
         try testClaudeWebToolCountsMergeWithOldSnapshot()
+        try testCodexServiceTierMerge()
         try testForeignRebaseStopsBeforeSnapshotOrCommit()
         try testDetachedHeadStopsBeforeSnapshot()
         try testSecondTransactionCannotEnterLockedRepository()
@@ -75,7 +76,7 @@ private enum SyncManagerIntegrationCheck {
         try testSaveConfigRejectsDeviceIdentityChangeInIsolatedHome()
         try testInheritedGitDirectoryCannotRedirectSync()
         try testPeerLoaderReportsBadFilesIndependently()
-        print("SyncManager integration checks passed: 22")
+        print("SyncManager integration checks passed: 23")
     }
 
     private static func testQwenWorkAbsoluteQuotaDecoding() throws {
@@ -296,6 +297,27 @@ private enum SyncManagerIntegrationCheck {
                    "merge should retain both tool counts in a single model row")
     }
 
+    private static func testCodexServiceTierMerge() throws {
+        let old = #"{"name":"GPT-6.3 Astra","in":100000,"cost":0.8,"pin":8,"pout":40}"#
+        let fast = #"{"name":"GPT-6.3 Astra","in":100000,"cost":1.6,"pin":16,"pout":80,"service_tiers":[{"tier":"fast","requests":1,"cost":1.6,"pin":16,"pout":80,"pcr":0.8,"long_context":false,"fallback":false}]}"#
+        func sample(_ json: String) throws -> Usage {
+            var value = try usage { _ in }
+            let model = try JSONDecoder().decode(TokenModelStat.self, from: Data(json.utf8))
+            value.codex.ranges.today = CodexRange(in: model.in, cost: model.cost, models: [model])
+            return value
+        }
+        let first = try sample(fast)
+        let merged = SyncManager.merge(local: first,
+            peers: [peer("fast", try sample(fast)), peer("old", try sample(old))], now: quotaNow)
+        let row = merged.codex.ranges.today.models.first
+        try expect(row?.serviceTiers?.count == 2 && row?.pin == 0 && row?.cost == 4,
+                   "mixed Codex snapshots must retain costs without claiming a single rate")
+        try expect(row?.serviceTiers?.first(where: { $0.tier == "fast" })?.requests == 2,
+                   "identical Fast rates did not merge")
+        try expect(row?.serviceTiers?.first(where: { $0.tier == "unknown" })?.cost == 0.8,
+                   "pre-tier peer usage was attributed to a known tier")
+    }
+
     private static func peer(_ id: String, _ usage: Usage) -> PeerDevice {
         let bounds = SyncManager.currentRangeBounds(now: quotaNow)
             .reduce(into: [String: RangeBoundary]()) { out, item in out[item.key.rawValue] = item.value }
@@ -387,11 +409,14 @@ private enum SyncManagerIntegrationCheck {
         let first = ResultBox()
         let firstManager = manager(repo: repo, deviceID: "device-a")
 
-        firstManager.synchronize(snapshotCommand: SyncCommand(
-            executable: "/bin/sh",
-            arguments: ["-c", "touch \(quote(started.path)); while [ ! -f \(quote(release.path)) ]; do sleep 0.05; done; printf '{\"_device\":\"device-a\",\"_ts\":1}' > device-a.json"],
-            supervisorExecutable: "/usr/bin/python3"
-        )) { first.value = $0 }
+        firstManager.synchronize(makeSnapshotCommand: { _, _ in
+            precondition(!Thread.isMainThread)
+            return SyncCommand(
+                executable: "/bin/sh",
+                arguments: ["-c", "touch \(quote(started.path)); while [ ! -f \(quote(release.path)) ]; do sleep 0.05; done; printf '{\"_device\":\"device-a\",\"_ts\":1}' > device-a.json"],
+                supervisorExecutable: "/usr/bin/python3"
+            )
+        }) { first.value = $0 }
         try waitForFile(started)
 
         let second = try synchronize(
@@ -417,11 +442,14 @@ private enum SyncManagerIntegrationCheck {
         let first = ResultBox()
         let managerA = manager(repo: clientA, deviceID: "device-a")
 
-        managerA.synchronize(snapshotCommand: SyncCommand(
-            executable: "/bin/sh",
-            arguments: ["-c", "touch \(quote(started.path)); while [ ! -f \(quote(release.path)) ]; do sleep 0.05; done; printf '{\"_device\":\"device-a\",\"_ts\":2}' > device-a.json"],
-            supervisorExecutable: "/usr/bin/python3"
-        )) { first.value = $0 }
+        managerA.synchronize(makeSnapshotCommand: { _, _ in
+            precondition(!Thread.isMainThread)
+            return SyncCommand(
+                executable: "/bin/sh",
+                arguments: ["-c", "touch \(quote(started.path)); while [ ! -f \(quote(release.path)) ]; do sleep 0.05; done; printf '{\"_device\":\"device-a\",\"_ts\":2}' > device-a.json"],
+                supervisorExecutable: "/usr/bin/python3"
+            )
+        }) { first.value = $0 }
         try waitForFile(started)
 
         try Data("{\"_device\":\"device-b\",\"_ts\":3}".utf8)
@@ -599,12 +627,14 @@ private enum SyncManagerIntegrationCheck {
         """
         let box = ResultBox()
         let startedAt = Date()
-        manager(repo: repo, deviceID: "device-a").synchronize(snapshotCommand: SyncCommand(
-            executable: "/bin/sh",
-            arguments: ["-c", shell],
-            supervisorExecutable: "/usr/bin/python3",
-            transactionTimeout: 5
-        )) { box.value = $0 }
+        manager(repo: repo, deviceID: "device-a").synchronize(makeSnapshotCommand: { _, _ in
+            return SyncCommand(
+                executable: "/bin/sh",
+                arguments: ["-c", shell],
+                supervisorExecutable: "/usr/bin/python3",
+                transactionTimeout: 5
+            )
+        }) { box.value = $0 }
         let result = try waitForResult(box, timeout: 18)
 
         try expect(result.code == .timedOut,
@@ -873,12 +903,14 @@ private enum SyncManagerIntegrationCheck {
         wait "$grandchild"
         """
         let box = ResultBox()
-        manager(repo: repo, deviceID: "device-orphan").synchronize(snapshotCommand: SyncCommand(
-            executable: "/bin/sh",
-            arguments: ["-c", shell],
-            supervisorExecutable: "/usr/bin/python3",
-            transactionTimeout: 5
-        )) { box.value = $0 }
+        manager(repo: repo, deviceID: "device-orphan").synchronize(makeSnapshotCommand: { _, _ in
+            return SyncCommand(
+                executable: "/bin/sh",
+                arguments: ["-c", shell],
+                supervisorExecutable: "/usr/bin/python3",
+                transactionTimeout: 5
+            )
+        }) { box.value = $0 }
         let result = try waitForResult(box, timeout: 18)
 
         try expect(result.code == .timedOut,
@@ -1062,11 +1094,13 @@ private enum SyncManagerIntegrationCheck {
 
     private static func synchronize(repo: URL, deviceID: String, shell: String) throws -> GitSyncResult {
         let box = ResultBox()
-        manager(repo: repo, deviceID: deviceID).synchronize(snapshotCommand: SyncCommand(
-            executable: "/bin/sh",
-            arguments: ["-c", shell],
-            supervisorExecutable: "/usr/bin/python3"
-        )) { box.value = $0 }
+        manager(repo: repo, deviceID: deviceID).synchronize(makeSnapshotCommand: { _, _ in
+            return SyncCommand(
+                executable: "/bin/sh",
+                arguments: ["-c", shell],
+                supervisorExecutable: "/usr/bin/python3"
+            )
+        }) { box.value = $0 }
         return try waitForResult(box, timeout: 20)
     }
 

@@ -8,7 +8,8 @@
 import json
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from unittest import mock
+from datetime import timedelta
 from pathlib import Path
 
 from test_codex_limits import USAGE
@@ -67,7 +68,9 @@ class ClaudeSideUsageTests(unittest.TestCase):
         self.old_dir = USAGE.CLAUDE_DIR
         USAGE.CLAUDE_DIR = self.tmp.name
         self.cache = {"v": USAGE._SCAN_CACHE_VERSION}
-        self.now = datetime.now().astimezone().replace(microsecond=0)
+        # Most cases require all fixture offsets (-10 to +5 minutes) to stay on the same day.
+        self.bounds = USAGE.range_bounds()
+        self.now = self.bounds["today"].replace(hour=12)
 
     def tearDown(self):
         USAGE.CLAUDE_DIR = self.old_dir
@@ -81,7 +84,7 @@ class ClaudeSideUsageTests(unittest.TestCase):
         return path
 
     def scan(self, key="all"):
-        return USAGE.scan_claude(USAGE.range_bounds(), self.cache)["ranges"][key]
+        return USAGE.scan_claude(self.bounds, self.cache)["ranges"][key]
 
     def test_haiku_search_counted_from_cost_state(self):
         self.write("project/s1.jsonl", [
@@ -108,6 +111,31 @@ class ClaudeSideUsageTests(unittest.TestCase):
         ])
         opus = self.scan()["models"][OPUS]
         self.assertEqual((opus["in"], opus["out"], opus["cr"], opus["cw"]), (150, 30, 5000, 50))
+
+    def test_cost_state_model_spelled_differently_is_not_counted_twice(self):
+        logged = "deepseek-v4-1-flash-1214"
+        spellings = ("deepseek/deepseek-v4.1-flash-1214", "DeepSeek-V4.1-Flash-1214",
+                     "deepseek-v4.1-flash-1214[1M]")
+        for index, spelled in enumerate(spellings):
+            session = f"alias-{index}"
+            self.write(f"project/{session}.jsonl", [
+                assistant(session, self.now, model=logged, inp=100, out=10, cr=1000),
+                cost_state(session, {spelled: {"in": 120, "out": 10, "cr": 1000}}),
+            ])
+        usage = self.scan()
+        # 每个会话只补 cost-state 比消息多出的 20 个输入，且归到消息里的模型名下
+        self.assertEqual(list(usage["models"]), [logged])
+        self.assertEqual((usage["in"], usage["out"], usage["cr"]), (360, 30, 3000))
+
+    def test_cost_state_keeps_different_model_versions_apart(self):
+        self.write("project/versions.jsonl", [
+            assistant("m1", self.now, model="deepseek-v4.1-flash-1017", inp=100),
+            cost_state("versions", {"deepseek-v4.1-flash-1017": {"in": 100},
+                                    "deepseek-v4.1-flash-1214": {"in": 40}}),
+        ])
+        models = self.scan()["models"]
+        self.assertEqual(models["deepseek-v4.1-flash-1017"]["in"], 100)
+        self.assertEqual(models["deepseek-v4.1-flash-1214"]["in"], 40)
 
     def test_message_and_side_web_searches_are_each_charged_once(self):
         self.write("project/search.jsonl", [
@@ -161,6 +189,22 @@ class ClaudeSideUsageTests(unittest.TestCase):
         usage = self.scan()
         self.assertEqual(set(usage["models"]), {OPUS})
         self.assertEqual(usage["in"], 100)
+
+    def test_incremental_cache_reads_straddling_midnight_keep_their_local_day(self):
+        before = self.bounds["today"] - timedelta(minutes=2)
+        after = before + timedelta(minutes=5)
+        self.write("project/midnight.jsonl", [
+            assistant("a", before, cr=3_500_000),
+            cost_state("midnight", {OPUS: {"cr": 3_500_000}}),
+        ])
+        self.assertEqual(self.scan("yesterday")["cr"], 3_500_000)
+        self.write("project/midnight.jsonl", [
+            assistant("b", after, cr=1_000_000),
+            cost_state("midnight", {OPUS: {"cr": 4_500_000}}),
+        ], append=True)
+        self.assertEqual(self.scan("today")["cr"], 1_000_000)
+        self.assertEqual(self.scan("yesterday")["cr"], 3_500_000)
+        self.assertEqual(self.scan("all")["cr"], 4_500_000)
 
     def test_resumed_session_counts_each_segment_once_on_its_own_day(self):
         earlier = self.now - timedelta(days=1)
@@ -259,6 +303,27 @@ class ClaudeSideUsageTests(unittest.TestCase):
         self.assertEqual(usage["models"][HAIKU]["in"], 1400)
         self.assertEqual(usage["models"][OPUS]["in"], 300)
         self.assertEqual(len(self.cache["claude"][str(path)]["costs"]), 2)
+
+    def test_unchanged_parent_is_recounted_when_subagent_appears_or_disappears(self):
+        self.write("project/parent.jsonl", [
+            assistant("p", self.now, inp=10),
+            cost_state("parent", {OPUS: {"in": 10}, HAIKU: {"in": 200}}),
+        ])
+        self.scan()
+        self.write("other.jsonl", [assistant("other", self.now, inp=15)])
+        with mock.patch.object(USAGE, "_claude_side_events", wraps=USAGE._claude_side_events) as sides:
+            self.scan()
+            self.assertNotIn("parent.jsonl", [Path(call.args[0]).name for call in sides.call_args_list])
+        child = self.write("project/parent/subagents/agent.jsonl", [assistant("sub", self.now, model=HAIKU, inp=150)])
+        self.scan()
+        def quota():
+            view = USAGE._quota_claude_events(self.cache)
+            self.assertEqual(view, USAGE._quota_claude_events({"claude": self.cache["claude"]}))
+            return sorted(row[2] for row in view)
+        self.assertEqual(quota(), [10, 15, 50, 150])
+        child.unlink()
+        self.scan()
+        self.assertEqual(quota(), [10, 15, 200])
 
     def test_quota_events_include_side_usage(self):
         self.write("project/s10.jsonl", [

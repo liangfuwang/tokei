@@ -43,7 +43,22 @@ enum ClaudeCLIQuotaBridge {
         var snapshot: Snapshot?
     }
 
-    private static let lock = NSLock()
+    // 同一账号只发起一次后台刷新，慢请求不阻塞其他账号的缓存更新。
+    private static let refreshLock = NSLock()
+    private static var refreshing = Set<URL>()
+
+    private static func beginRefresh(_ url: URL) -> Bool {
+        refreshLock.lock()
+        defer { refreshLock.unlock() }
+        return refreshing.insert(url).inserted
+    }
+
+    private static func endRefresh(_ url: URL) {
+        refreshLock.lock()
+        defer { refreshLock.unlock() }
+        refreshing.remove(url)
+    }
+
     private static let refreshInterval = 5 * 60
     // 额度耗尽、还没到重置时刻时放慢到每小时查一次。不一直睡到重置：
     // 提前重置和升级套餐要靠这次复查才看得到。
@@ -65,23 +80,11 @@ enum ClaudeCLIQuotaBridge {
 
     private static let defaultKeychainService = "Claude Code-credentials"
 
-    static func fetchQuota(now: Date = Date()) -> [String: Any]? {
-        lock.lock()
-        defer { lock.unlock() }
-        return fetchQuota(
-            nowEpoch: Int(now.timeIntervalSince1970),
-            cacheURL: cacheURL,
-            credentialLoader: { loadCredential(service: defaultKeychainService) },
-            requester: requestQuota
-        )
-    }
-
     /// 额外的 Claude Code 账号：设了 CLAUDE_CONFIG_DIR 的账号，凭据在钥匙串的
     /// "Claude Code-credentials-<sha256(配置目录)前 8 位>" 条目里。这里只认 ~/.claude-* 目录
     /// （目录里要有 .claude.json，即登录过），每个账号单独缓存、单独限频。
-    static func fetchExtraAccountQuotas(now: Date = Date()) -> [[String: Any]] {
-        lock.lock()
-        defer { lock.unlock() }
+    static func fetchExtraAccountQuotas(now: Date = Date(), enabled: @escaping () -> Bool) -> [[String: Any]] {
+        guard enabled() else { return [] }
         let nowEpoch = Int(now.timeIntervalSince1970)
         let home = FileManager.default.homeDirectoryForCurrentUser
         let names = (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []
@@ -96,9 +99,10 @@ enum ClaudeCLIQuotaBridge {
             let service = "\(defaultKeychainService)-\(hash)"
             let cache = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".tokei/claude_cli_quota_cache_\(hash).json")
-            guard var quota = fetchQuota(
+            guard var quota = cachedQuota(
                 nowEpoch: nowEpoch,
                 cacheURL: cache,
+                enabled: enabled,
                 credentialLoader: { loadCredential(service: service) },
                 requester: requestQuota
             ) else { continue }
@@ -108,29 +112,58 @@ enum ClaudeCLIQuotaBridge {
         return out
     }
 
-    static func fetchQuota(
-        nowEpoch: Int,
-        cacheURL: URL,
-        credentialLoader: () -> Credential?,
-        requester: (String) -> RequestResult
+    // Refresh in parallel with the local collector. Both its input and its
+    // completed result can read the atomic snapshot without waiting on TLS.
+    static func cachedQuota(now: Date, enabled: @escaping () -> Bool) -> [String: Any]? {
+        cachedQuota(nowEpoch: Int(now.timeIntervalSince1970), cacheURL: cacheURL,
+                    enabled: enabled, credentialLoader: { loadCredential(service: defaultKeychainService) },
+                    requester: requestQuota)
+    }
+
+    static func cachedQuota(
+        nowEpoch: Int, cacheURL: URL, enabled: @escaping () -> Bool,
+        credentialLoader: @escaping () -> Credential?,
+        requester: @escaping (String) -> RequestResult
     ) -> [String: Any]? {
-        var state = loadState(from: cacheURL)
+        guard enabled() else { return nil }
+        let state = loadState(from: cacheURL)
+        if needsRefresh(state, nowEpoch: nowEpoch), beginRefresh(cacheURL) {
+            DispatchQueue.global(qos: .utility).async {
+                defer { endRefresh(cacheURL) }
+                _ = fetchQuota(nowEpoch: nowEpoch, cacheURL: cacheURL,
+                               credentialLoader: credentialLoader, requester: requester,
+                               enabled: enabled)
+            }
+        }
+        return state.snapshot.map { dictionary(from: $0, nowEpoch: nowEpoch) }
+    }
+
+    private static func needsRefresh(_ state: State, nowEpoch: Int) -> Bool {
         if let snapshot = state.snapshot {
             let interval = isExhausted(snapshot, nowEpoch: nowEpoch)
                 ? exhaustedRefreshInterval : refreshInterval
             let fetchedAge = nowEpoch - state.fetchedAt
             if -300...interval ~= fetchedAge,
                !resetReached(snapshot, nowEpoch: nowEpoch) {
-                return dictionary(from: snapshot, nowEpoch: nowEpoch)
+                return false
             }
         }
 
-        if let blockedUntil = state.blockedUntil, blockedUntil > nowEpoch {
-            return state.snapshot.map { dictionary(from: $0, nowEpoch: nowEpoch) }
-        }
-
+        if let blockedUntil = state.blockedUntil, blockedUntil > nowEpoch { return false }
         let failedAge = nowEpoch - state.failedAt
-        if state.failedAt > 0, -300...refreshInterval ~= failedAge {
+        return state.failedAt <= 0 || failedAge < -300 || failedAge > refreshInterval
+    }
+
+    static func fetchQuota(
+        nowEpoch: Int,
+        cacheURL: URL,
+        credentialLoader: () -> Credential?,
+        requester: (String) -> RequestResult,
+        enabled: () -> Bool = { true }
+    ) -> [String: Any]? {
+        guard enabled() else { return nil }
+        var state = loadState(from: cacheURL)
+        guard needsRefresh(state, nowEpoch: nowEpoch) else {
             return state.snapshot.map { dictionary(from: $0, nowEpoch: nowEpoch) }
         }
 
@@ -142,7 +175,9 @@ enum ClaudeCLIQuotaBridge {
             return state.snapshot.map { dictionary(from: $0, nowEpoch: nowEpoch) }
         }
 
+        guard enabled() else { return nil }
         let requestResult = requester(credential.accessToken)
+        guard enabled() else { return nil }
         let payload: [String: Any]
         switch requestResult {
         case let .success(value):
@@ -213,14 +248,22 @@ enum ClaudeCLIQuotaBridge {
         return Credential(accessToken: token, expiresAtMilliseconds: expiry)
     }
 
-    private static func requestQuota(accessToken: String) -> RequestResult {
+    // A proxy handshake can take longer than 6s even when the usage API is
+    // healthy. Allow one bounded request, without retrying or ignoring 429s.
+    static func quotaSessionConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
+        configuration.urlCredentialStorage = nil
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
-        configuration.timeoutIntervalForRequest = 6
-        configuration.timeoutIntervalForResource = 8
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 20
+        return configuration
+    }
+
+    private static func requestQuota(accessToken: String) -> RequestResult {
+        let configuration = quotaSessionConfiguration()
         let delegate = ClaudeQuotaNoRedirectDelegate()
         let session = URLSession(
             configuration: configuration,
@@ -243,7 +286,7 @@ enum ClaudeCLIQuotaBridge {
             finished.signal()
         }
         task.resume()
-        guard finished.wait(timeout: .now() + 9) == .success else {
+        guard finished.wait(timeout: .now() + configuration.timeoutIntervalForResource + 1) == .success else {
             task.cancel()
             return .failure
         }
@@ -396,9 +439,11 @@ enum ClaudeCLIQuotaBridge {
     }
 
     private static func resetReached(_ snapshot: Snapshot, nowEpoch: Int) -> Bool {
+        // A server still reporting the previous window after reset should not
+        // bypass the five-minute cache on every poll.
         [snapshot.q5Reset, snapshot.q7Reset, snapshot.qfReset]
             .compactMap { $0 }
-            .contains { $0 <= nowEpoch }
+            .contains { snapshot.updated < $0 && $0 <= nowEpoch }
     }
 
     private static func dictionary(from snapshot: Snapshot, nowEpoch: Int) -> [String: Any] {

@@ -1,7 +1,7 @@
 // 通用 token 卡片（PanelView.tokenUsageBlock）和用它的十几家工具，外加 Kimi Code。
 import * as Fmt from "../lib/fmt";
 import { data, L } from "../lib/i18n";
-import { getRange, tokenRange, type Ranges, type TokenModelStat, type TokenUsageRange } from "../lib/types";
+import { getRange, hasRecordedCost, tokenRange, type Ranges, type TokenModelStat, type TokenUsageRange } from "../lib/types";
 import {
   CardHead,
   CostHeadline,
@@ -25,7 +25,7 @@ import type { CardContext, CardSpec } from "./spec";
 
 export const EMPTY_TOKEN_RANGE: TokenUsageRange = {};
 
-export function tokenUsageMetrics(r: TokenUsageRange, inclusiveIO = false): Metric[] {
+export function tokenUsageMetrics(r: TokenUsageRange, inclusiveIO = false, showEmptyCacheWrite = true): Metric[] {
   const t = tokenRange(r);
   if (inclusiveIO) {
     const items = [metric("arrow.down", L("输入"), Fmt.human(t.in + t.cr + t.cw)), metric("arrow.up", L("输出"), Fmt.human(t.out + t.reason))];
@@ -38,8 +38,8 @@ export function tokenUsageMetrics(r: TokenUsageRange, inclusiveIO = false): Metr
     metric("arrow.down", L("输入"), Fmt.human(t.in)),
     metric("arrow.up", L("输出"), Fmt.human(t.out)),
     metric("bolt.fill", L("缓存读"), Fmt.human(t.cr)),
-    metric("square.stack.3d.up.fill", L("缓存写"), Fmt.human(t.cw)),
   ];
+  if (t.cw > 0 || showEmptyCacheWrite) items.push(metric("square.stack.3d.up.fill", L("缓存写"), Fmt.human(t.cw)));
   if (t.reason > 0) items.push(metric("brain", L("推理"), Fmt.human(t.reason)));
   return items;
 }
@@ -73,6 +73,7 @@ export function UnpricedModelsNote({ models }: { models: TokenModelStat[] }) {
 export interface TokenUsageOptions {
   inclusiveIO?: boolean;
   showsCost?: boolean;
+  recordedCostOnly?: boolean;
   showsCredits?: boolean;
   reasonIncludedInOutput?: boolean;
   outputOnly?: boolean;
@@ -85,6 +86,7 @@ export function TokenUsageBody({
   ctx,
   inclusiveIO = false,
   showsCost = true,
+  recordedCostOnly = false,
   showsCredits = false,
   reasonIncludedInOutput = false,
   outputOnly = false,
@@ -96,12 +98,14 @@ export function TokenUsageBody({
     <>
       <CostHeadline value={Fmt.human(total)} caption={outputOnly ? `${ctx.rangeLabel} · ${L("仅输出")}` : L("%@ 总量", ctx.rangeLabel)} />
       <MetricGrid
-        top={showsCost && !outputOnly ? [metric("dollarsign.circle", L("≈成本"), estimatedCostLabel(raw))] : []}
+        top={showsCost && !outputOnly ? [recordedCostOnly
+          ? metric("dollarsign.circle", L("已记录费用"), hasRecordedCost(r) ? Fmt.nativeMoney(r.cost, r.cost_cny) : "—")
+          : metric("dollarsign.circle", L("≈成本"), estimatedCostLabel(raw))] : []}
         hit={outputOnly ? 0 : r.hit}
         extra={[...credit, ...(outputOnly ? [metric("arrow.up", L("输出"), Fmt.human(r.out)), metric("brain", L("推理"), Fmt.human(r.reason))] : tokenUsageMetrics(raw, inclusiveIO)), ...perfMetrics(r.perf)]}
         tint={tint}
       />
-      {showsCost && !outputOnly && <UnpricedModelsNote models={r.models} />}
+      {showsCost && !recordedCostOnly && !outputOnly && <UnpricedModelsNote models={r.models} />}
       {outputOnly && r.models.map(m => <div key={m.model_id ?? m.name}>{data(m.name)} · {L("仅输出")}: {Fmt.human(m.out + (m.reason ?? 0))} ({L("输出")} {Fmt.human(m.out)} · {L("推理")} {Fmt.human(m.reason ?? 0)})</div>)}
       {!outputOnly && r.models.length > 0 && (
         <ModelDisclosure
@@ -161,6 +165,7 @@ function tokenCard(config: TokenUsageCardConfig): CardSpec {
         ctx={ctx}
         inclusiveIO={config.inclusiveIO}
         showsCost={config.showsCost}
+        recordedCostOnly={config.recordedCostOnly}
         showsCredits={config.showsCredits}
         reasonIncludedInOutput={config.reasonIncludedInOutput}
         outputOnly={config.outputOnly}
@@ -177,6 +182,15 @@ export const mimocodeCard = tokenCard({
   title: "MiMoCode",
   visibleKey: "showMimoCode",
   tint: Theme.mimocode,
+});
+export const devecoCard = tokenCard({
+  id: "deveco",
+  key: "deveco",
+  name: "DevEco Code",
+  title: "DevEco Code",
+  visibleKey: "showDevEcoCode",
+  tint: Theme.deveco,
+  recordedCostOnly: true,
 });
 export const piCard = tokenCard({ id: "pi", key: "pi", name: "Pi", title: "Pi Coding Agent", visibleKey: "showPi", tint: Theme.pi });
 export const primeAgentCard = tokenCard({
@@ -268,6 +282,10 @@ export const copilotCard = tokenCard({
 
 interface KimiCodeStat {
   ranges: Ranges<TokenUsageRange>;
+  subscription_period?: string | null;
+  p7?: number | null;
+  r7?: number | null;
+  p7_stale?: boolean | null;
   p5?: number | null;
   pw?: number | null;
   r5?: number | null;
@@ -281,17 +299,25 @@ interface KimiCodeStat {
 function KimiCodeCard({ ctx }: { ctx: CardContext }) {
   const x = (ctx.usage.kimicode ?? { ranges: undefined }) as KimiCodeStat;
   const r = tokenRange(getRange(x.ranges, ctx.range, EMPTY_TOKEN_RANGE));
-  const hasQuota = x.p5 != null || x.pw != null;
-  const hasStale = x.p5_stale === true || x.pw_stale === true;
+  const hasQuota = x.p5 != null || x.pw != null || x.p7 != null;
+  const hasStale = x.p5_stale === true || x.pw_stale === true || x.p7_stale === true;
   const tint = Theme.kimicode;
+  const items = tokenUsageMetrics(r, false, false);
+  if (r.requests > 0) {
+    items.push(metric("waveform", L("调用"), Fmt.human(r.requests)));
+  }
+  if (r.tool_calls > 0) items.push(metric("wrench.and.screwdriver", L("工具调用"), Fmt.human(r.tool_calls)));
+  const speedHelp = r.perf ? L("按 %@ 次匹配的模型调用计算，输出 Token 总数除以解码总时长，排除首字等待和工具执行。", r.perf.n) : undefined;
+  items.push(...perfMetrics(r.perf, true, speedHelp));
+  const period = x.subscription_period === "month" ? L("月剩余") : x.subscription_period === "week" ? L("周剩余") : L("订阅额度剩余");
   return (
     <VStack>
       <CardHead title="Kimi Code" tint={tint} sessions={r.sessions} />
       {r.sessions > 0 ? (
         <>
           <CostHeadline value={Fmt.human(r.in + r.out + r.cr + r.cw + r.reason)} caption={L("%@ 总量", ctx.rangeLabel)} />
-          <MetricGrid hit={r.hit} extra={tokenUsageMetrics(r)} tint={tint} />
-          {r.models.length > 0 && <ModelDisclosure rows={tokenModelRows(r.models)} tint={tint} periodLabel={ctx.rangeLabel} />}
+          <MetricGrid hit={r.hit} extra={items} tint={tint} />
+          {r.models.length > 0 && <ModelDisclosure rows={tokenModelRows(r.models, { perf: r.perf })} tint={tint} periodLabel={ctx.rangeLabel} />}
         </>
       ) : hasQuota ? (
         <UsageEmptyHint
@@ -307,12 +333,13 @@ function KimiCodeCard({ ctx }: { ctx: CardContext }) {
       )}
       {(hasQuota || hasStale) && <ThinDivider />}
       {x.p5 != null && <QuotaRow title={L("5h 剩余")} pct={100 - x.p5} reset={x.r5} tint={tint} stale={x.p5_stale === true} />}
-      {x.pw != null && <QuotaRow title={L("订阅额度剩余")} pct={100 - x.pw} reset={x.rw} tint={tint} stale={x.pw_stale === true} />}
+      {x.p7 != null && <QuotaRow title={L("周剩余")} pct={100 - x.p7} reset={x.r7} tint={tint} stale={x.p7_stale === true} />}
+      {x.pw != null && <QuotaRow title={period} pct={100 - x.pw} reset={x.rw} tint={tint} stale={x.pw_stale === true} />}
       {hasStale && (
         <StaleQuotaFootnote
           updated={x.q_updated}
           help={L(
-            "Kimi Code 的登录态很快到期,过期后 Tokei 不再查询官方额度,也不会代它刷新。在 Kimi Code 里发一条消息即可让它自行刷新,额度随后恢复更新。",
+            "Tokei 只读查询额度。登录过期时，请在 Kimi Code CLI 中恢复登录。",
           )}
         />
       )}
@@ -322,7 +349,7 @@ function KimiCodeCard({ ctx }: { ctx: CardContext }) {
           <ThinDivider />
           <QuotaStateNotice
             title={L("暂未获取到额度数据")}
-            detail={L("用量统计不受影响；登录 Kimi Code 后会自动展示官方额度。")}
+            detail={L("桌面端用量可直接统计。查询额度需要有效的 Kimi Code CLI 登录。")}
             source={L("Kimi Code 本地登录态")}
             updated={null}
             tint={tint}
@@ -342,7 +369,8 @@ export const kimicodeCard: CardSpec = {
   active: ({ usage, range }) => {
     const x = (usage.kimicode ?? {}) as KimiCodeStat;
     const r = tokenRange(getRange(x.ranges, range, EMPTY_TOKEN_RANGE));
-    return r.sessions > 0 || x.p5 != null || x.pw != null || x.p5_stale === true || x.pw_stale === true;
+    return r.sessions > 0 || x.p5 != null || x.pw != null || x.p7 != null ||
+      x.p5_stale === true || x.pw_stale === true || x.p7_stale === true;
   },
   render: (ctx) => <KimiCodeCard ctx={ctx} />,
 };

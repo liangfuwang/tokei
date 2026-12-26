@@ -1,32 +1,13 @@
 import Combine
 import Foundation
 
-struct QuotaModelActivity: Codable, Equatable, Identifiable {
-    var model: String
-    var tokenDelta: Int
-
-    var id: String { model }
-}
-
-struct QuotaHistoryPoint: Codable, Equatable, Identifiable {
-    var timestamp: Int
-    var claudeFiveHourRemaining: Double?
-    var claudeWeekRemaining: Double?
-    var claudeFableWeekRemaining: Double?
-    var codexWeekRemaining: Double?
-    var claudeActivity: [QuotaModelActivity] = []
-    var codexActivity: [QuotaModelActivity] = []
-    /// Provider window IDs stay stable across display-language changes.
-    var antigravityRemaining: [String: Double]?
-
-    var id: Int { timestamp }
-}
-
 struct QuotaCapture {
     var claudeFiveHourRemaining: Double?
     var claudeWeekRemaining: Double?
     var claudeFableWeekRemaining: Double?
     var codexWeekRemaining: Double?
+    var codexReadingAt: Int?
+    var codexWeekResetAt: Int?
     var claudeModelTotals: [String: Int]
     var codexModelTotals: [String: Int]
     var antigravityRemaining: [String: Double]
@@ -36,6 +17,8 @@ struct QuotaCapture {
         claudeWeekRemaining: Double? = nil,
         claudeFableWeekRemaining: Double? = nil,
         codexWeekRemaining: Double? = nil,
+        codexReadingAt: Int? = nil,
+        codexWeekResetAt: Int? = nil,
         claudeModelTotals: [String: Int] = [:],
         codexModelTotals: [String: Int] = [:],
         antigravityRemaining: [String: Double] = [:]
@@ -44,6 +27,8 @@ struct QuotaCapture {
         self.claudeWeekRemaining = claudeWeekRemaining
         self.claudeFableWeekRemaining = claudeFableWeekRemaining
         self.codexWeekRemaining = codexWeekRemaining
+        self.codexReadingAt = codexReadingAt
+        self.codexWeekResetAt = codexWeekResetAt
         self.claudeModelTotals = claudeModelTotals
         self.codexModelTotals = codexModelTotals
         self.antigravityRemaining = antigravityRemaining
@@ -64,7 +49,8 @@ private struct QuotaHistoryState: Codable {
 final class QuotaHistoryStore: ObservableObject {
     static let shared = QuotaHistoryStore()
 
-    @Published private(set) var points: [QuotaHistoryPoint]
+    @Published private(set) var snapshot: QuotaHistorySnapshot
+    var points: [QuotaHistoryPoint] { snapshot.points }
 
     private let fileURL: URL
     private let retentionSeconds: Int
@@ -79,7 +65,7 @@ final class QuotaHistoryStore: ObservableObject {
         self.fileURL = fileURL
         retentionSeconds = max(24, retentionHours) * 60 * 60
         state = Self.loadState(from: fileURL)
-        points = state.points.sorted { $0.timestamp < $1.timestamp }
+        snapshot = QuotaHistorySnapshot(sortedPoints: state.points.sorted { $0.timestamp < $1.timestamp })
     }
 
     func record(_ capture: QuotaCapture, at date: Date = Date()) {
@@ -88,9 +74,9 @@ final class QuotaHistoryStore: ObservableObject {
         let cutoff = minute - retentionSeconds
         var changed = false
 
-        let retained = points.filter { $0.timestamp >= cutoff }
-        if retained.count != points.count {
-            points = retained
+        var next = points
+        if let first = next.first, first.timestamp < cutoff {
+            next = Array(next[next.firstAtOrAfter(cutoff)...])
             changed = true
         }
 
@@ -143,6 +129,8 @@ final class QuotaHistoryStore: ObservableObject {
             claudeWeekRemaining: normalized(capture.claudeWeekRemaining),
             claudeFableWeekRemaining: normalized(capture.claudeFableWeekRemaining),
             codexWeekRemaining: normalized(capture.codexWeekRemaining),
+            codexReadingAt: capture.codexReadingAt,
+            codexWeekResetAt: capture.codexWeekResetAt,
             claudeActivity: claudeActivity,
             codexActivity: codexActivity,
             antigravityRemaining: normalizedWindows(capture.antigravityRemaining)
@@ -157,18 +145,27 @@ final class QuotaHistoryStore: ObservableObject {
             !incoming.codexActivity.isEmpty
 
         if hasUsefulData {
-            if let lastIndex = points.indices.last, points[lastIndex].timestamp == minute {
-                let merged = merge(points[lastIndex], with: incoming)
-                if merged != points[lastIndex] {
-                    points[lastIndex] = merged
+            if let last = next.last, last.timestamp >= minute {
+                let index = last.timestamp == minute ? next.count - 1 : next.firstAtOrAfter(minute)
+                if next[index].timestamp == minute {
+                    let merged = merge(next[index], with: incoming)
+                    if merged != next[index] {
+                        next[index] = merged
+                        changed = true
+                    }
+                } else {
+                    next.insert(incoming, at: index)
                     changed = true
                 }
             } else {
-                points.append(incoming)
+                next.append(incoming)
                 changed = true
             }
         }
 
+        if changed {
+            snapshot = QuotaHistorySnapshot(sortedPoints: next)
+        }
         if changed || nextClaudeBaseline.changed || nextCodexBaseline.changed {
             state.points = points
             saveState()
@@ -177,7 +174,7 @@ final class QuotaHistoryStore: ObservableObject {
 
     func points(since date: Date) -> [QuotaHistoryPoint] {
         let cutoff = Int(date.timeIntervalSince1970)
-        return points.filter { $0.timestamp >= cutoff }
+        return Array(points[points.firstAtOrAfter(cutoff)...])
     }
 
     func flushPendingWrites() {
@@ -289,8 +286,11 @@ final class QuotaHistoryStore: ObservableObject {
             incoming.claudeWeekRemaining ?? existing.claudeWeekRemaining
         merged.claudeFableWeekRemaining =
             incoming.claudeFableWeekRemaining ?? existing.claudeFableWeekRemaining
-        merged.codexWeekRemaining =
-            incoming.codexWeekRemaining ?? existing.codexWeekRemaining
+        if let remaining = incoming.codexWeekRemaining {
+            merged.codexWeekRemaining = remaining
+            merged.codexReadingAt = incoming.codexReadingAt
+            merged.codexWeekResetAt = incoming.codexWeekResetAt
+        }
         if let windows = incoming.antigravityRemaining {
             merged.antigravityRemaining = (existing.antigravityRemaining ?? [:])
                 .merging(windows) { _, latest in latest }

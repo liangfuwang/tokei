@@ -1,5 +1,5 @@
 // Windows 桌面窗口：导航、页签、卡片网格、页脚，以及设置等其他页面。
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CARDS } from "./cards/registry";
 import type { CardContext, CardSpec } from "./cards/spec";
 import { sortedUsageCards } from "./lib/cardOrder";
@@ -12,11 +12,17 @@ import { needsTrayCycleData } from "./lib/trayTokens";
 import { pushTrayTooltip, rangeLabel, UsageProvider, useUsageStore } from "./lib/store";
 import { DISPLAY_RANGES, type RangeKey, type Usage } from "./lib/types";
 import { hideQuickPanel, isQuickSurface, openMainWindow } from "./lib/surface";
+import { BrandMark } from "./ui/BrandMark";
 import { Icon } from "./ui/Icon";
 import { Card, CardHeadTrailing } from "./ui/kit";
 import { fill, fs, rgba, T, Theme } from "./ui/theme";
+// The seasonal entry occupies space above the cards. Include it on the
+// first paint so an asynchronous chunk cannot push the entire grid down.
+import YearEntry from "./pages/dashboard/year/Entry";
+import { season } from "./pages/dashboard/year/season";
 
 const DashboardPage = lazy(() => import("./pages/Dashboard"));
+const YearWrapped = lazy(() => import("./pages/dashboard/year/YearWrapped"));
 const ProjectsPage = lazy(() => import("./pages/Projects"));
 const QuotaHistoryPage = lazy(() => import("./pages/QuotaHistory"));
 const SettingsPage = lazy(() => import("./pages/Settings"));
@@ -25,17 +31,7 @@ function Loading() {
   return <div className="page-loading" role="status"><span className="spinner" /><span>{L("加载中…")}</span></div>;
 }
 
-export type PanelMode = "cards" | "quotaHistory" | "dashboard" | "projects" | "settings";
-
-function festiveEmoji(): string | null {
-  const d = new Date();
-  const key = `${d.getMonth() + 1}-${d.getDate()}`;
-  if (key === "12-24" || key === "12-25") return "🎄";
-  if (key === "1-1") return "🎉";
-  if (key === "10-31") return "🎃";
-  if (key === "2-14") return "❤️";
-  return null;
-}
+export type PanelMode = "cards" | "quotaHistory" | "dashboard" | "projects" | "settings" | "year";
 
 function HeaderButton({ icon, active, tip, onClick }: { icon: string; active: boolean; tip: string; onClick: () => void }) {
   return (
@@ -48,15 +44,11 @@ function HeaderButton({ icon, active, tip, onClick }: { icon: string; active: bo
 
 function Header({ mode, setMode }: { mode: PanelMode; setMode: (m: PanelMode) => void }) {
   const { lastUpdated } = useUsageStore();
-  const emoji = festiveEmoji();
   const toggle = (target: PanelMode) => setMode(mode === target ? "cards" : target);
   return (
     <header className="panel-header">
       <button className="plain panel-brand" title={L("主页")} onClick={() => setMode("cards")}>
-        <span style={{ position: "relative", display: "grid", placeItems: "center" }}>
-          <Icon name="timer" size={fs(18)} color={rgba(Theme.claude)} strokeWidth={2.6} />
-          {emoji && <span style={{ position: "absolute", right: -9, top: -9, fontSize: fs(11) }}>{emoji}</span>}
-        </span>
+        <BrandMark />
         <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
           <span style={{ fontSize: fs(15), fontWeight: 700, letterSpacing: 0.5, color: T.primary }}>Tokei</span>
           <span style={{ fontSize: fs(9), color: T.tertiary, whiteSpace: "nowrap" }}>{L("知度 · AI 用量")}</span>
@@ -90,7 +82,7 @@ function QuickHeader({ range }: { range: RangeKey }) {
   return (
     <header className="quick-header">
       <div className="quick-brand">
-        <Icon name="timer" size={fs(18)} color={rgba(Theme.claude)} />
+        <BrandMark quick />
         <div>
           <span className="quick-title">Tokei <span>{L("快捷面板")}</span></span>
           <span className="quick-updated" style={{ fontSize: fs(9.5) }}>{lastUpdated}</span>
@@ -118,16 +110,18 @@ interface CopyFeedback {
 function useCopyFeedback() {
   const [state, setState] = useState<CopyFeedback>({ footer: false, tool: null });
   const timer = useRef<number | undefined>(undefined);
-  const mark = (next: CopyFeedback) => {
-    setState(next);
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setState({ footer: false, tool: null }), 1600);
-  };
-  return {
-    state,
-    markFooter: () => mark({ footer: true, tool: null }),
-    markTool: (id: string) => mark({ footer: false, tool: id }),
-  };
+  return useMemo(() => {
+    const mark = (next: CopyFeedback) => {
+      setState(next);
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setState({ footer: false, tool: null }), 1600);
+    };
+    return {
+      state,
+      markFooter: () => mark({ footer: true, tool: null }),
+      markTool: (id: string) => mark({ footer: false, tool: id }),
+    };
+  }, [state]);
 }
 
 type Copy = ReturnType<typeof useCopyFeedback>;
@@ -201,7 +195,7 @@ function CardsPage({ range, setRange, copy }: { range: RangeKey; setRange: (k: R
   const ordered = sortedUsageCards(shown, usage, range);
   const inactive = visible.filter((spec) => !shown.includes(spec)).map(cardName);
   const render = (spec: CardSpec) => (
-    <Card key={`${spec.id}:${range}`} tint={spec.tint}>
+    <Card key={spec.id} tint={spec.tint}>
       <CardHeadTrailing.Provider
         value={safe(() => spec.copyable?.(ctx) ?? true, false) ? <CardCopyButton spec={spec} range={range} copy={copy} /> : null}
       >
@@ -276,10 +270,16 @@ function Footer({ mode, range, copy, quick = false }: { mode: PanelMode; range: 
 
 function Panel({ ready }: { ready: boolean }) {
   const [mode, setMode] = useState<PanelMode>("cards");
+  const [receipt, setReceipt] = useState(() => ({ year: season().year, years: [] as number[], from: "dashboard" as PanelMode }));
+  const openYear = useCallback((year: number, years: number[]) => {
+    setReceipt({ year, years, from: mode });
+    setMode("year");
+  }, [mode]);
   const [range, setRange] = useState<RangeKey>(() => {
     const value = new URLSearchParams(window.location.search).get("range") as RangeKey;
     return DISPLAY_RANGES.includes(value) ? value : "today";
   });
+  const closeSettings = useCallback(() => setMode("cards"), []);
   const copy = useCopyFeedback();
   const scroll = useRef<HTMLElement>(null);
   usePrefsVersion();
@@ -292,7 +292,7 @@ function Panel({ ready }: { ready: boolean }) {
   }, [language]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented) {
         if (isQuickSurface) void hideQuickPanel();
         else setMode("cards");
       }
@@ -324,31 +324,36 @@ function Panel({ ready }: { ready: boolean }) {
       window.removeEventListener("keydown", onKey);
     };
   }, []);
+  const home = useMemo(() => <CardsPage range={range} setRange={setRange} copy={copy} />, [range, copy]);
   const content = useMemo(() => {
-    if (isQuickSurface) return <CardsPage range={range} setRange={setRange} copy={copy} />;
-    if (!ready && mode !== "cards") return <Loading />;
+    if (isQuickSurface || mode === "cards") return null;
+    if (!ready) return <Loading />;
     switch (mode) {
       case "settings":
-        return <SettingsPage onClose={() => setMode("cards")} />;
+        return <SettingsPage onClose={closeSettings} />;
       case "dashboard":
-        return <DashboardPage />;
+        return <DashboardPage onOpenYear={openYear} />;
+      case "year":
+        return <YearWrapped initialYear={receipt.year} knownYears={receipt.years} onBack={() => setMode(receipt.from)} />;
       case "projects":
         return <ProjectsPage />;
       case "quotaHistory":
         return <QuotaHistoryPage />;
       default:
-        return <CardsPage range={range} setRange={setRange} copy={copy} />;
+        return null;
     }
-  }, [mode, range, copy, ready]);
+  }, [mode, ready, closeSettings, openYear, receipt]);
   return (
-    <div className={`panel${isQuickSurface ? " quick-window" : ""}`}>
-      {isQuickSurface ? <QuickHeader range={range} /> : <Header mode={mode} setMode={setMode} />}
+    <div className={`panel${isQuickSurface ? " quick-window" : mode === "year" ? " year-window" : ""}`}>
+      {isQuickSurface ? <QuickHeader range={range} /> : mode !== "year" && <Header mode={mode} setMode={setMode} />}
       <main className="panel-scroll" ref={scroll}>
         <div className="panel-content">
-        <Suspense fallback={<Loading />}>{content}</Suspense>
+          {!isQuickSurface && mode === "cards" && <YearEntry home open={openYear} />}
+          <Activity mode={isQuickSurface || mode === "cards" ? "visible" : "hidden"}>{home}</Activity>
+          <Suspense fallback={<Loading />}>{content}</Suspense>
         </div>
       </main>
-      <Footer mode={mode} range={range} copy={copy} quick={isQuickSurface} />
+      {mode !== "year" && <Footer mode={mode} range={range} copy={copy} quick={isQuickSurface} />}
     </div>
   );
 }

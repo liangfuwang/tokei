@@ -141,6 +141,18 @@ class TencentCreditBillingTests(unittest.TestCase):
         self.assertEqual(fixed["cost"], 0.0)
         self.assertEqual(day["cost"], 3.0)  # 账本本身不改
 
+    def test_annual_estimate_matches_corrected_daily_credits(self):
+        ledger = {"tools": {tool: {"2026-12-01": {"in": 20, "credits": 100, "cost": 3.0}}
+                            for tool in USAGE._TENCENT_CREDIT_TOOLS}}
+        original = json.dumps(ledger)
+        with mock.patch.object(USAGE, "_load_ledger", return_value=ledger):
+            result = USAGE.build_daily_costs("2026", refresh=False, _cache={}, _codex_days=({}, {}))
+            hint = USAGE._annual_estimate(ledger, USAGE.date(2026, 12, 25))
+        self.assertEqual(hint, {"year": 2026, "cost": 0, "cost_cny": 15.0})
+        self.assertEqual(result["year_cost"], hint["cost"])
+        self.assertEqual(result["daily"][0]["cost_cny"], hint["cost_cny"])
+        self.assertEqual(json.dumps(ledger), original)
+
     def test_daily_yuan_includes_tencent_tools(self):
         record = USAGE._workbuddy_usage_record(tencent_item(40.0))
         cache = {"workbuddy": {"/tmp/a.jsonl": {"records": [record]}}}
@@ -301,6 +313,38 @@ class ClaudeExtraAccountTests(unittest.TestCase):
         src = (ROOT / "usage.30s.py").read_text(encoding="utf-8")
         self.assertIn("_claude_unrecorded_session_owners(cache, list(fc.keys()), owners)", src)
 
+    def test_account_split_survives_cached_day_summaries(self):
+        from datetime import datetime, timedelta
+        from test_claude_dedup import assistant
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "projects")
+            project = root / "project"
+            project.mkdir(parents=True)
+            now = datetime.now().astimezone()
+            before = assistant("first", 12, timestamp=now - timedelta(seconds=4))
+            after = assistant("second", 25, timestamp=now)
+            single = assistant("third", 42, timestamp=now)
+            (project / "shared.jsonl").write_text("".join(json.dumps(r) + "\n" for r in (before, before, after)))
+            (project / "single.jsonl").write_text(json.dumps(single) + "\n")
+            owners = {"shared": [[0, "acc2"], [int(now.timestamp() * 1000) - 2000, ""]],
+                      "single": [[0, "acc3"]]}
+            with mock.patch.multiple(USAGE, HOME=tmp, CLAUDE_DIR=str(root), _SCAN_SHARD_BUCKET_BYTES=1,
+                                     _SCAN_CACHE_FILE=str(Path(tmp, "scan_cache.json")),
+                                     _LEDGER_CACHE={"data": {"tools": {}}, "dirty": False, "urgent": False},
+                                     _claude_session_owners=lambda _: owners):
+                cache = {"v": USAGE._SCAN_CACHE_VERSION, "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT}
+                bounds = USAGE.range_bounds()
+                first = USAGE.scan_claude(bounds, cache)
+                self.assertEqual(first["ranges"]["all"]["in"], 79)
+                self.assertEqual(first["accounts"]["acc2"]["all"]["in"], 12)
+                self.assertEqual(first["accounts"]["acc3"]["all"]["in"], 42)
+                USAGE._save_scan_cache(cache)
+                warm = USAGE._load_scan_cache(scan_summary=True)
+                self.assertIsInstance(warm["claude"], USAGE._ClaudeScanSummary)
+                self.assertEqual(USAGE.scan_claude(bounds, warm), first)
+                owners["shared"] = [[0, "acc2"]]
+                self.assertEqual(USAGE.scan_claude(bounds, warm)["accounts"]["acc2"]["all"]["in"], 37)
+
     def test_no_extra_accounts_means_no_split(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".claude").mkdir()
@@ -350,7 +394,7 @@ class SwiftCustomizationTests(SourceGuard):
     def test_combined_cycle_spend_is_not_shown_as_one_accounts_bill(self):
         self.assertInSource("showCycleSpend: u.claude.accountNames.isEmpty", "PanelView.swift")
         self.assertInSource("toolID: nil, showCycleSpend: false", "PanelView.swift")
-        self.assertInSource('if showCycleSpend {\n                        cycleSpendRow("claude"', "PanelView.swift")
+        self.assertInSource('if showCycleSpend {\n                        CycleSpendRow(tool: "claude"', "PanelView.swift")
 
     def test_extra_account_quota_is_read_only_from_its_own_keychain_item(self):
         self.assertInSource("func fetchExtraAccountQuotas", "ClaudeCLIQuotaBridge.swift")
@@ -360,7 +404,7 @@ class SwiftCustomizationTests(SourceGuard):
     def test_desktop_quota_goes_to_the_account_the_desktop_app_is_logged_into(self):
         # Claude 桌面版可能登录的是额外账号：按缓存 URL 的组织 ID 对 .claude.json 认账号，不能一律算默认账号
         self.assertInSource("claudeCacheOrganization(data)", "DataLoader.swift")
-        self.assertInSource("switch claudeDesktopOwner(org: state.snapshot?.org", "DataLoader.swift")
+        self.assertInSource("switch claudeDesktopOwner(org: snapshot.org", "DataLoader.swift")
         # 认不出账号就不统计，不兜底算主卡（2026-12-15 用户要求）
         self.assertInSource("guard let org = org?.lowercased() else { return .other }", "DataLoader.swift")
         self.assertNotIn("primaryOrg == nil && matches.isEmpty ? .primary",

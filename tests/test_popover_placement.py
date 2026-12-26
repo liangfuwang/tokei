@@ -1,5 +1,7 @@
-import sys
+import platform
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +11,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PopoverPlacementTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
+    def test_bounded_card_grid_preserves_visible_height(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp, "grid-rows")
+            subprocess.run(["swiftc", "-O", "-module-cache-path", str(Path(tmp, "modules")),
+                            str(ROOT / "Tokei/Sources/Tokei/CardGridRows.swift"),
+                            str(ROOT / "tests/swift/CardGridRowsCheck.swift"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
     @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
     def test_anchor_screen_takes_precedence(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -17,9 +28,12 @@ class PopoverPlacementTests(unittest.TestCase):
                 [
                     "swiftc",
                     "-parse-as-library",
+                    "-target", f"{platform.machine()}-apple-macosx13.0",
                     "-module-cache-path", str(Path(tmp) / "module-cache"),
                     "-framework", "AppKit",
                     str(ROOT / "Tokei/Sources/Tokei/PanelPlacement.swift"),
+                    str(ROOT / "Tokei/Sources/Tokei/CardGridRows.swift"),
+                    str(ROOT / "Tokei/Sources/Tokei/EqualHeightGrid.swift"),
                     str(ROOT / "tests/swift/PopoverPlacementCheck.swift"),
                     "-o", str(binary),
                 ],
@@ -63,6 +77,25 @@ class PopoverPlacementTests(unittest.TestCase):
         self.assertIn("PanelView.PanelMode(rawValue: panelLayout.page)", app_source)
         self.assertIn("layout.pageDidChange(next.rawValue, width: pageWidth(for: next))",
                       panel_source)
+
+    def test_narrow_header_and_footer_leave_room_for_the_device_picker(self):
+        # #110: the fixed-size brand plus picker and four buttons once displaced the entire grid.
+        src = ROOT / "Tokei/Sources/Tokei"
+        panel = (src / "PanelView.swift").read_text()
+        header = panel[panel.index("var header: some View"):panel.index("var deviceScopePicker: some View")]
+        footer = panel[panel.index("var footer: some View"):panel.index("private func copyUsageImage")]
+        self.assertIn("compactControls: Bool { pageWidth(for: mode) <= 420 }", panel)
+        self.assertIn("let scope = hasMultipleDevices && !customDates", header)
+        self.assertIn(".fixedSize(horizontal: !compact, vertical: true)", header)
+        self.assertIn("if !compact { updateStamp }", header)
+        self.assertIn(".frame(minHeight: compact ?", header)
+        self.assertEqual(footer.count("compact: compact"), 4)
+        design = (src / "Design.swift").read_text()
+        self.assertIn(".accessibilityLabel(Text(label))", design)
+        self.assertIn("SegmentedTabs(sel: $sel, compact: compactControls)", panel)
+        self.assertIn("row(keys.prefix(3))", design)
+        self.assertIn("row(keys.dropFirst(3))", design)
+        self.assertIn(".accessibilityLabel(", (src / "KeepAwake.swift").read_text())
 
     def test_open_panel_follows_the_status_item_when_its_width_changes(self):
         """面板开着时在设置里切到「仅图标」，菜单栏按钮变窄、图标挪了位置，箭头却还指着原处。

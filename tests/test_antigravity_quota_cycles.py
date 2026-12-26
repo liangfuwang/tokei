@@ -15,6 +15,7 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.now = 1_800_000_000
         for name, file in [("_QUOTA_ANCHOR_FILE", "cycles.json"),
+                           ("_QUOTA_HISTORY_FILE", "history.json"),
                            ("_ANTIGRAVITY_QUOTA_USAGE_FILE", "events.json")]:
             patcher = mock.patch.object(USAGE, name, str(Path(self.tmp.name) / file))
             patcher.start(); self.addCleanup(patcher.stop)
@@ -135,6 +136,25 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         self.assertEqual(cycles["antigravity-gemini-weekly"]["used_pct"], .5)
         self.assertTrue(cycles["antigravity-gemini-weekly"]["projection_available"])
 
+    def test_mixed_usage_does_not_reassign_the_current_cycle_or_lose_history(self):
+        payload = self.payload()
+        cache = self.cache([self.event("before-switch")])
+        original = self.cycles(payload, cache)
+        self.assertTrue(original["antigravity-gemini-weekly"]["projection_available"])
+        before = USAGE._load_quota_anchors()
+        quota = payload["antigravity"]
+        quota.update(accounts=[{"account_id": "a"}, {"account_id": "b"}], mixed_since=self.now)
+        quota["windows"][0]["used_pct"] = 99
+        self.assertEqual(self.cycles(payload, cache), {})
+        self.assertEqual(USAGE._load_quota_anchors(), before)
+        quota["accounts"] = [{"account_id": "b"}]
+        self.assertEqual(self.cycles(payload, cache), {})
+        self.assertEqual(USAGE._load_quota_anchors(), before)
+        self.now += 7 * 86400
+        quota["mixed_since"] = self.now
+        completed = self.all_cycles(payload, {})
+        self.assertTrue(any(row["tokens"] == 125 and not row["current"] for row in completed))
+
     def test_live_reset_restores_whole_week_after_a_temporary_later_zero(self):
         payload = self.payload()
         window = payload["antigravity"]["windows"][0]
@@ -217,6 +237,159 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         anchor, = USAGE._load_quota_anchors()[key]
         self.assertEqual((anchor["first_seen"], anchor["last_seen"]), (quota["updated"], quota["updated"]))
 
+    def test_same_deadline_refill_replays_history_and_preserves_exact_event_boundaries(self):
+        payload = self.payload()
+        quota = payload["antigravity"]
+        quota.update(account="test", account_id="a" * 64, updated=self.now)
+        window = quota["windows"][0]
+        key, reset = window["id"], window["reset"]
+        anchors = {}
+        USAGE._record_quota_anchor(anchors, key, reset, 38.31, self.now - 3300)
+        USAGE._save_quota_anchors(anchors)
+        at = self.now - 1200
+        series = [(at - 60, 61.69), (at, 99.87), (at + 60, 99.87), (at + 300, 99.32)]
+        points = [{"timestamp": ts, "antigravityRemaining": {quota["account_id"] + ":" + key: value}}
+                  for ts, value in reversed(series)]
+        history = Path(USAGE._QUOTA_HISTORY_FILE)
+        history.write_text(json.dumps({"version": 1, "points": points}))
+        cache = self.cache([self.event("before", amount=300, offset=-1201),
+                            self.event("exact", amount=200, offset=-1200),
+                            self.event("recent", amount=100),
+                            self.event("other", model="claude-opus-5-5", offset=-2200)])
+        cycles = self.all_cycles(payload, cache)
+        current, earlier = [c for c in cycles if c["window_id"] == key]
+        self.assertEqual((current["start"], current["end"], current["tokens"]), (at, reset, 350))
+        self.assertEqual((earlier["end"], earlier["tokens"], earlier["current"]), (at, 325, False))
+        self.assertAlmostEqual(earlier["used_pct"], 38.31)
+        self.assertEqual(current["used_pct"], 10)
+        self.assertTrue(current["inferred_refill"] and current["projection_available"])
+        self.assertTrue(current["approx"] and earlier["approx"])
+        self.assertFalse(earlier["projection_available"])
+        self.assertEqual([c["tokens"] for c in cycles if c["window_id"] != key], [125])
+        history.unlink()
+        with mock.patch.object(USAGE, "_load_quota_history_points", side_effect=AssertionError("replayed twice")):
+            self.assertEqual(self.all_cycles(payload, {}), cycles)
+        # Future peaks belong to the shorter, post-refill segment alone.
+        self.now += 600
+        quota["updated"] = self.now
+        window["used_pct"] = 25
+        self.all_cycles(payload, {})
+        self.now = reset + 100
+        quota["updated"] = self.now
+        window.update(reset=reset + 7 * 86400, used_pct=0)
+        new, past, old = [c for c in self.all_cycles(payload, {}) if c["window_id"] == key]
+        self.assertEqual((new["start"], past["end"], past["used_pct"]), (reset, reset, 25))
+        self.assertAlmostEqual(old["used_pct"], 38.31)
+        self.assertEqual(old["tokens"] + past["tokens"] + new["tokens"], 675)
+
+    def test_live_refill_needs_independent_readings_and_tracks_multiple_cuts(self):
+        payload = self.payload()
+        quota = payload["antigravity"]
+        quota.update(account="A", account_id="a" * 64)
+        window = quota["windows"][0]
+        key = window["id"]
+        def record(offset, value):
+            window["used_pct"] = value
+            quota["updated"] = self.now + offset
+            USAGE._record_local_quota_readings(payload, self.now + offset)
+        record(-3000, 39)
+        record(-2700, 0.1)
+        # Reusing one cached observation cannot confirm a refill.
+        USAGE._record_local_quota_readings(payload, self.now - 2400)
+        pending = self.cycles(payload, {})[key]
+        self.assertFalse(pending["projection_available"])
+        self.assertNotIn("inferred_refill", pending)
+        record(-2400, 0.3)
+        record(-1800, 25)
+        record(-1200, 0.2)
+        record(-900, 0.2)
+        record(-1000, 90)  # A delayed result cannot raise the new segment's peak.
+        record(0, 4)
+        rows = [c for c in self.all_cycles(payload, {}) if c["window_id"] == key]
+        self.assertEqual([c["start"] - self.now for c in rows], [-1200, -2700, -3600])
+        self.assertEqual([c["used_pct"] for c in rows], [4, 25, 39])
+        self.assertEqual([c["current"] for c in rows], [True, False, False])
+
+    def test_spikes_drift_gaps_and_account_switches_do_not_split_the_week(self):
+        for name, values in [
+                ("temporary", [(-900, 38, "a"), (-600, 0, "a"), (-300, 39, "a")]),
+                ("drift", [(-900, 3, "a"), (-600, 1, "a"), (-300, 1.2, "a")]),
+                ("partial", [(-900, 38, "a"), (-600, 15, "a"), (-300, 16, "a")]),
+                ("offline", [(-3000, 38, "a"), (-600, 0, "a"), (-300, 1, "a")]),
+                ("switch", [(-900, 38, "a"), (-600, 0, "b"), (-300, 1, "b")])]:
+            with self.subTest(name=name):
+                USAGE._save_quota_anchors({})
+                payload = self.payload()
+                quota = payload["antigravity"]
+                window = quota["windows"][0]
+                for offset, value, account in values:
+                    quota.update(updated=self.now + offset, account=account, account_id=account * 64)
+                    window["used_pct"] = value
+                    USAGE._record_local_quota_readings(payload, self.now + offset)
+                only, = [c for c in self.all_cycles(payload, {}) if c["window_id"] == window["id"]]
+                self.assertEqual(only["start"], self.now - 3600)
+                self.assertTrue(only["projection_available"])
+                self.assertNotIn("inferred_refill", only)
+
+    def test_migration_never_joins_other_accounts_or_transient_cached_minute_samples(self):
+        payload = self.payload()
+        quota = payload["antigravity"]
+        quota.update(account="A", account_id="a" * 64, updated=self.now)
+        window = quota["windows"][0]
+        key, reset = window["id"], window["reset"]
+        anchors = {}
+        USAGE._record_quota_anchor(anchors, key, reset, 38, self.now - 3000)
+        USAGE._save_quota_anchors(anchors)
+        samples = []
+        for prefix in ("", "b" * 64 + ":", "a" * 64 + ":"):
+            for offset, value in [(-1800, 62), (-1500, 100), (-1440, 100), (-1260, 100),
+                                  (-1200, 60 if prefix.startswith("a") else 99), (60, 100), (360, 99)]:
+                samples.append({"timestamp": self.now + offset, "antigravityRemaining": {prefix + key: value}})
+        Path(USAGE._QUOTA_HISTORY_FILE).write_text(json.dumps({"version": 1, "points": samples}))
+        only, = [c for c in self.all_cycles(payload, {}) if c["window_id"] == key]
+        self.assertEqual(only["start"], self.now - 3600)
+        self.assertNotIn("inferred_refill", only)
+
+    def test_warm_retention_skips_rows_and_repairs_replaced_or_deleted_history(self):
+        cache = self.cache([self.event("one")])
+
+        def retain():
+            USAGE._remember_antigravity_quota_usage(cache["gemini"], self.now, scan_cache=cache)
+
+        retain()
+        history = Path(USAGE._ANTIGRAVITY_QUOTA_USAGE_FILE)
+        # A subsequent collector reads the checkpoint from its on-disk cache manifest.
+        with mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(self.tmp.name) / "scan.json")):
+            USAGE._save_scan_cache(cache)
+            cache, damaged = USAGE._read_scan_cache_file()
+        self.assertFalse(damaged)
+        cache["_dirty"] = False
+        with mock.patch.object(USAGE.json, "load", side_effect=AssertionError("reread warm history")):
+            retain()
+        self.assertFalse(cache["_dirty"])
+
+        # A concurrent writer retained another session. Keep that session during the next refresh.
+        other = self.cache([self.event("two")], "two")["gemini"]
+        next(iter(other.values()))["sid"] = "another-session"
+        USAGE._remember_antigravity_quota_usage(other, self.now)
+        retain()
+        self.assertEqual(len(json.loads(history.read_bytes())["events"]), 2)
+        for damage in (None, b"broken"):
+            if damage is None:
+                history.unlink()
+            else:
+                history.write_bytes(damage)
+            retain()
+            self.assertEqual(len(json.loads(history.read_bytes())["events"]), 1)
+
+        entry = next(iter(cache["gemini"].values()))
+        entry.update(sig="updated", mtime=3, events=[self.event("one", 300)])
+        with mock.patch.object(USAGE.os, "replace", side_effect=OSError("write failed")):
+            retain()
+        retain()
+        rows = USAGE._remember_antigravity_quota_usage({}, self.now)
+        self.assertEqual([row[2] for row in rows.values()], [300])
+
     def test_delayed_snapshot_cannot_replace_a_newer_event_but_can_backfill_missing_ids(self):
         latest = self.cache([self.event("same", 200)], "latest")["gemini"]
         next(iter(latest.values()))["mtime"] = 2
@@ -233,6 +406,65 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         rows = USAGE._remember_antigravity_quota_usage(corrected, self.now)
         self.assertEqual(len(rows), 1)
         self.assertEqual(next(iter(rows.values()))[2], 100)
+
+    def test_deleted_v1_rows_with_identical_counters_stay_separate_until_identified(self):
+        import hashlib
+        path = Path(USAGE._ANTIGRAVITY_QUOTA_USAGE_FILE)
+        event = dict(self.event("one"), response_id="shared")
+        row = [self.now - 60, event["model"], 100, 20, 50, 5]
+        keys = [hashlib.sha256((sid + ":one").encode()).hexdigest()[:32]
+                for sid in ("ag-session", "temporarily-missing")]
+        path.write_text(json.dumps({"version": 1, "sources": {}, "events": dict.fromkeys(keys, row)}))
+        cache = self.cache([event])["gemini"]
+        retained = USAGE._remember_antigravity_quota_usage(cache, self.now)
+        self.assertEqual(len(retained), 2)
+        cache["back.db"] = dict(next(iter(cache.values())), sid="temporarily-missing")
+        self.assertEqual(len(USAGE._remember_antigravity_quota_usage(cache, self.now)), 1)
+
+    def test_newer_history_format_is_not_overwritten(self):
+        path = Path(USAGE._ANTIGRAVITY_QUOTA_USAGE_FILE)
+        original = json.dumps({"version": 99, "events": {}, "sources": {}})
+        path.write_text(original)
+        meta = {}
+        USAGE._remember_antigravity_quota_usage(self.cache([self.event("one")])["gemini"],
+                                                self.now, out_meta=meta)
+        self.assertTrue(meta["failed"])
+        self.assertEqual(path.read_text(), original)
+
+    def test_cycle_preview_from_old_scan_does_not_prevent_response_id_upgrade(self):
+        cache = self.cache([self.event("one")])
+        files = cache["gemini"]
+        files["copy.db"] = dict(next(iter(files.values())), sid="copy")
+        earlier = USAGE._remember_antigravity_quota_usage(files, self.now, scan_cache=cache)
+        self.assertEqual(len(earlier), 2)
+        for entry in files.values():
+            entry.update(response_id_checked=True, events=[dict(self.event("one"), response_id="shared")])
+        updated = USAGE._remember_antigravity_quota_usage(files, self.now, scan_cache=cache)
+        self.assertEqual(len(updated), 1)
+
+    def test_forked_sessions_with_same_response_id_count_once_in_cycles(self):
+        shared_parent = dict(self.event("parent.db:0:0", 200), response_id="resp-shared")
+        shared_child = dict(self.event("child.db:0:0", 200), response_id="resp-shared")
+        child_only = dict(self.event("child.db:1:0", 300), response_id="resp-child")
+        no_id_parent = self.event("parent.db:2:0", 50)
+        no_id_child = self.event("child.db:2:0", 60)
+        cache = {
+            "gemini": {
+                "/synthetic/conversations/parent.db": {
+                    "sid": "parent", "rank": 3, "v": USAGE._GEMINI_PARSE_VERSION,
+                    "sig": "p", "updated": "2027-01-15", "mtime": 1,
+                    "events": [shared_parent, no_id_parent],
+                },
+                "/synthetic/conversations/child.db": {
+                    "sid": "child", "rank": 3, "v": USAGE._GEMINI_PARSE_VERSION,
+                    "sig": "c", "updated": "2027-01-15", "mtime": 2,
+                    "events": [shared_child, child_only, no_id_child],
+                },
+            }
+        }
+        cycle = self.cycles(self.payload(), cache)["antigravity-gemini-weekly"]
+        # Input: 200 (shared once) + 300 + 50 + 60 = 610; Output+Thoughts: 4 * 25 = 100 -> 710.
+        self.assertEqual(cycle["tokens"], 710)
 
 
 if __name__ == "__main__":

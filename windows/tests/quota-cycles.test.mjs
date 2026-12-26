@@ -48,6 +48,14 @@ test("Antigravity appears in the leading cycle section with per-pool statistics 
   assert.match(html, /Claude\/GPT 周/);
   assert.doesNotMatch(html, /Gemini 5h|Claude\/GPT 5h/);
   assert.match(html, /本机会话/);
+  const refill = { ...ag, inferred_refill: true, tokens: 12000, cost: 2.5 };
+  const before = { ...ag, current: false, start: ag.start - 3600, end: ag.start, tokens: 34000 };
+  const afterHtml = section([refill, before]);
+  assert.match(afterHtml, /额度提前回升，约从 \d\d-\d\d \d\d:\d\d/);
+  assert.match(afterHtml, /本机过去几个周期/);
+  assert.equal(detail.projectedTotal(decode([refill, before]).cycles[0]), 48000);
+  assert.equal(detail.decodeQuotaDetail(JSON.stringify(payload([{ ...ag, inferred_refill: "false" }]))), null);
+  assert.doesNotMatch(html, /额度提前回升/);
   assert.ok(html.indexOf("Antigravity ·") < html.indexOf("Codex 周额度"));
   for (const override of [{ projection_available: false }, { used_pct: 0 }]) {
     const point = decode([cycle({ ...ag, ...override })]).cycles[0];
@@ -58,12 +66,16 @@ test("Antigravity appears in the leading cycle section with per-pool statistics 
   const early = decode([cycle({ ...ag, used_pct: 0.5 })]).cycles[0];
   assert.equal(detail.projectedTotal(early), 24691200);
   assert.equal(detail.projectedCost(early), 2500);
-  assert.match(section([cycle({ ...ag, used_pct: 0.5 })]), /用满额度约/);
+  const local = section([cycle({ ...ag, used_pct: 0.5 }), cycle({ ...ag, current: false })]);
+  assert.match(local, /本机本周期已用/);
+  assert.match(local, /额度用满时本机约/);
+  assert.match(local, /本机过去几个周期/);
+  assert.doesNotMatch(local, /用满额度约/);
   const cached = { ...ag, cached_reading_at: now - 300 };
   const cachedHtml = section([cached]);
   assert.match(cachedHtml, /上次读到/);
   assert.match(cachedHtml, /已用 25%/);
-  assert.doesNotMatch(cachedHtml, /用满额度约/);
+  assert.doesNotMatch(cachedHtml, /用满额度约|额度用满时本机约/);
   assert.equal(detail.projectedCost(decode([cached]).cycles[0]), null);
   assert.doesNotMatch(section([cycle({ ...ag, used_pct: 0.5 })]), /预测积累中/);
   for (const used of [0, -1, 101, NaN, Infinity]) {

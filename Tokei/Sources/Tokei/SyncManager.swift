@@ -258,6 +258,15 @@ final class SyncManager {
 
     @discardableResult
     static func setDoubaoWorkQuotaEnabled(_ enabled: Bool) -> Bool {
+        setLocalSwitch("doubaowork_quota_enabled", enabled)
+    }
+
+    @discardableResult
+    static func setMuseEnabled(_ enabled: Bool) -> Bool {
+        setLocalSwitch("muse_enabled", enabled)
+    }
+
+    private static func setLocalSwitch(_ key: String, _ enabled: Bool) -> Bool {
         withConfigLock {
             var dictionary: [String: Any] = [:]
             if FileManager.default.fileExists(atPath: configPath.path) {
@@ -267,7 +276,7 @@ final class SyncManager {
                 }
                 dictionary = object
             }
-            dictionary["doubaowork_quota_enabled"] = enabled
+            dictionary[key] = enabled
             try writeConfigDictionary(dictionary)
             return true
         } ?? false
@@ -287,13 +296,17 @@ final class SyncManager {
         return setConfigValue(enabled, forKey: "\(provider)_quota_enabled")
     }
 
-    static func providerSetting(_ key: String) -> String? {
-        guard providerSettingKeys.contains(key),
-              let data = try? Data(contentsOf: configPath),
-              let dictionary = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let value = dictionary[key] as? String else { return nil }
-        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? nil : cleaned
+    static func providerSettings() -> [String: String] {
+        guard let data = try? Data(contentsOf: configPath),
+              let dictionary = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        var settings: [String: String] = [:]
+        for key in providerSettingKeys {
+            if let value = dictionary[key] as? String {
+                let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { settings[key] = cleaned }
+            }
+        }
+        return settings
     }
 
     @discardableResult
@@ -302,6 +315,23 @@ final class SyncManager {
         let cleaned = value?.trimmingCharacters(in: .whitespacesAndNewlines)
         let stored = (cleaned?.isEmpty == false) ? cleaned : nil
         return setConfigValue(stored, forKey: key)
+    }
+
+    static let sessionTools = ["pi", "qodercli", "qodercli_cn"]
+
+    static func sessionDirectories() -> [String: [String]] {
+        guard let data = try? Data(contentsOf: configPath),
+              let dictionary = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return Dictionary(uniqueKeysWithValues: sessionTools.map {
+            let paths = dictionary[$0 + "_session_dirs"] as? [String] ?? []
+            var seen = Set<String>()
+            return ($0, paths.filter { seen.insert($0).inserted })
+        })
+    }
+
+    static func setSessionDirectories(_ paths: [String], for tool: String) -> Bool {
+        guard sessionTools.contains(tool), paths.count <= 8 else { return false }
+        return setConfigValue(paths.isEmpty ? nil : paths, forKey: tool + "_session_dirs")
     }
 
     private static func setConfigValue(_ value: Any?, forKey key: String) -> Bool {
@@ -390,7 +420,7 @@ final class SyncManager {
             }
             var cleaned = raw
             for key in cleaned.keys where key.hasPrefix("_") { cleaned.removeValue(forKey: key) }
-            let usage: Usage
+            var usage: Usage
             do {
                 let cleanData = try JSONSerialization.data(withJSONObject: cleaned)
                 usage = try Usage.decode(from: cleanData)
@@ -432,6 +462,7 @@ final class SyncManager {
                         out[item.key.rawValue] = item.value
                     }
             }
+            recoverClaudeModels(&usage.claude.ranges, from: raw, bounds: rangeBounds)
             peers.append(PeerDevice(
                 deviceId: deviceId,
                 lastSync: Date(timeIntervalSince1970: TimeInterval(ts)),
@@ -456,13 +487,14 @@ final class SyncManager {
                 adoptClaudeQuota(&u.claude, from: peerClaude)
             }
             mergeRanges(&u.codex.ranges, peer.usage.codex.ranges, pairs)
-            if let localReserve = u.codex.reserveRanges,
-               let peerReserve = peer.usage.codex.reserveRanges {
-                var merged = localReserve
+            if let peerReserve = peer.usage.codex.reserveRanges, !pairs.isEmpty {
+                // The first Reserve snapshot must pass the same date boundaries as
+                // normal usage. A peer can still be reporting the previous year.
+                var merged = u.codex.reserveRanges ?? CodexRanges(
+                    today: .init(), yesterday: .init(), week: .init(), last_week: .init(),
+                    month: .init(), year: .init(), all: nil)
                 mergeRanges(&merged, peerReserve, pairs)
                 u.codex.reserveRanges = merged
-            } else if u.codex.reserveRanges == nil {
-                u.codex.reserveRanges = peer.usage.codex.reserveRanges
             }
             mergeRanges(&u.gemini.ranges, peer.usage.gemini.ranges, pairs)
             mergeRanges(&u.grok.ranges, peer.usage.grok.ranges, pairs)
@@ -496,6 +528,7 @@ final class SyncManager {
             mergeRanges(&u.hermes.ranges, peer.usage.hermes.ranges, pairs)
             mergeRanges(&u.zcode.ranges, peer.usage.zcode.ranges, pairs)
             mergeRanges(&u.mimocode.ranges, peer.usage.mimocode.ranges, pairs)
+            mergeRanges(&u.deveco.ranges, peer.usage.deveco.ranges, pairs)
             mergeRanges(&u.openclaw.ranges, peer.usage.openclaw.ranges, pairs)
             mergeRanges(&u.pi.ranges, peer.usage.pi.ranges, pairs)
             mergeRanges(&u.prime_agent.ranges, peer.usage.prime_agent.ranges, pairs)
@@ -605,7 +638,9 @@ final class SyncManager {
         for src in RangeKey.allCases {
             guard let peerBoundary = peer.rangeBounds[src.rawValue] else { continue }
             if src == .all {
-                pairs.append((.all, .all))
+                // Older devices use year as the fallback for a missing all.
+                // Read that fallback before adding any of this peer's year.
+                pairs.insert((.all, .all), at: 0)
                 continue
             }
             if let dst = RangeKey.allCases.first(where: { local[$0] == peerBoundary }) {
@@ -651,13 +686,94 @@ final class SyncManager {
         return fmt.string(from: date)
     }
 
+    // Some legacy peers have an inflated Claude model list but intact daily
+    // counters. Read only that tool, only on a conflict. Never change its totals
+    // or write back the peer's file.
+    private struct ClaudeLedgerRow: Decodable {
+        var `in` = 0, out = 0, cr = 0, cw = 0
+        var cost = 0.0
+        var models: [String: ClaudeLedgerRow]?
+        var counts: [Int] { [`in`, out, cr, cw] }
+
+        mutating func add(_ other: Self) -> Bool {
+            guard zip(counts, other.counts).allSatisfy({ $1 >= 0 && $0 <= Int.max - $1 }),
+                  other.cost >= 0, (cost + other.cost).isFinite else { return false }
+            `in` += other.in
+            out += other.out
+            cr += other.cr
+            cw += other.cw
+            cost += other.cost
+            return true
+        }
+
+        func matches(_ fields: [Int], cost amount: Double) -> Bool {
+            counts == fields && abs(cost - amount) < 0.005
+        }
+    }
+
+    private static func recoverClaudeModels(_ ranges: inout ClaudeRanges, from raw: [String: Any],
+                                            bounds: [String: RangeBoundary]) {
+        let conflicts = RangeKey.allCases.filter { key in
+            if key == .all && ranges.all == nil { return false }
+            let r = ranges.get(key)
+            return r.models.reduce(0, { $0 + $1.total }) > r.tokens
+        }
+        guard !conflicts.isEmpty, let ledger = raw["_ledger"] as? [String: Any],
+              let tools = ledger["tools"] as? [String: Any], let claude = tools["claude"] as? [String: Any],
+              let data = try? JSONSerialization.data(withJSONObject: claude),
+              let days = try? JSONDecoder().decode([String: ClaudeLedgerRow].self, from: data) else { return }
+        let formatter = Date.ISO8601FormatStyle(timeZone: .gmt).year().month().day()
+        for key in conflicts {
+            guard let bound = bounds[key.rawValue] else { continue }
+            var range = ranges.get(key)
+            var total = ClaudeLedgerRow()
+            var all: [String: ClaudeLedgerRow] = [:], verified: [String: ClaudeLedgerRow] = [:]
+            for (date, day) in days {
+                guard date >= (bound.start ?? ""), date < (bound.end ?? "9999-12-31"),
+                      let parsed = try? formatter.parse(date), formatter.format(parsed) == date else { continue }
+                guard total.add(day) else { return }
+                guard let models = day.models else { continue }
+                var sum = ClaudeLedgerRow()
+                for (id, row) in models {
+                    guard sum.add(row), all[id, default: ClaudeLedgerRow()].add(row) else { return }
+                }
+                guard sum.matches(day.counts, cost: day.cost) else { continue }
+                for (id, row) in models {
+                    guard verified[id, default: ClaudeLedgerRow()].add(row) else { return }
+                }
+            }
+            guard total.matches([range.in, range.out, range.cr, range.cw], cost: range.cost) else { continue }
+            // The ledger contains raw IDs, the card has friendly names. Reuse
+            // a name only on an unambiguous match across all four counters and cost.
+            let labels = Dictionary(grouping: range.models) { [$0.in, $0.out, $0.cr, $0.cw] }
+            let keys = Dictionary(grouping: all.values, by: \.counts)
+            var recovered: [ClaudeModelStat] = []
+            for (id, good) in verified where good.counts.contains(where: { $0 > 0 }) {
+                guard let original = all[id], keys[original.counts]?.count == 1,
+                      let candidates = labels[original.counts], candidates.count == 1,
+                      let label = candidates.first, abs(label.cost - original.cost) < 0.005 else { continue }
+                let row = ClaudeModelStat(name: label.name, in: good.in, out: good.out, cr: good.cr, cw: good.cw,
+                                          cost: good.cost, pin: label.pin, pout: label.pout, pcr: label.pcr)
+                mergeClaudeModels(&recovered, [row])
+            }
+            range.models = recovered
+            ranges.set(key, range)
+        }
+    }
+
+
     private static func mergeRanges(_ dst: inout ClaudeRanges, _ src: ClaudeRanges, _ pairs: [(src: RangeKey, dst: RangeKey)]) {
         for pair in pairs {
             var d = dst.get(pair.dst), s = src.get(pair.src)
+            // Some old ledgers retained duplicated Claude model details.
+            // Check each device before a shortfall elsewhere can hide them.
+            if d.models.reduce(0, { $0 + $1.total }) > d.tokens { d.models = [] }
+            if s.models.reduce(0, { $0 + $1.total }) <= s.tokens {
+                mergeClaudeModels(&d.models, s.models)
+            }
             d.in += s.in; d.out += s.out; d.cr += s.cr; d.cw += s.cw
             d.cost += s.cost; d.sessions += s.sessions
             d.hit = hitRate(cached: d.cr, input: d.in, cacheWrite: d.cw)
-            mergeClaudeModels(&d.models, s.models)
             d.perf = PerfStat.merged(d.perf, s.perf)
             dst.set(pair.dst, d)
         }
@@ -783,8 +899,16 @@ final class SyncManager {
     private static func mergeRanges(_ dst: inout TokenUsageRanges, _ src: TokenUsageRanges, _ pairs: [(src: RangeKey, dst: RangeKey)]) {
         for pair in pairs {
             var d = dst.get(pair.dst), s = src.get(pair.src)
+            // Older peers have tokens but no call count. Never present a partial denominator.
+            if (d.totalTokens > 0 && d.requests == 0) || (s.totalTokens > 0 && s.requests == 0) {
+                d.requests = 0
+            } else {
+                d.requests += s.requests
+            }
+            if let tools = s.tool_calls { d.tool_calls = (d.tool_calls ?? 0) + tools }
             d.in += s.in; d.out += s.out; d.cr += s.cr; d.cw += s.cw
             d.reason += s.reason; d.cost += s.cost; d.credits += s.credits; d.sessions += s.sessions
+            if s.has_recorded_cost == true { d.has_recorded_cost = true }
             d.cost_cny = (d.cost_cny ?? 0) + (s.cost_cny ?? 0)
             d.hit = hitRate(cached: d.cr, input: d.in, cacheWrite: d.cw)
             mergeTokenModels(&d.models, s.models)
@@ -851,6 +975,29 @@ final class SyncManager {
         dst.sort { $0.cost > $1.cost }
     }
 
+    private static func mergeServiceTiers(_ dst: inout TokenModelStat, _ src: TokenModelStat) {
+        // Old peers report only a total. Do not infer speed from their unit prices.
+        func tiers(_ row: TokenModelStat) -> [CodexServiceTier] {
+            row.serviceTiers ?? [CodexServiceTier(tier: "unknown", long_context: false,
+                fallback: true, requests: 0, cost: row.cost, pin: 0, pout: 0, pcr: 0)]
+        }
+        var merged = tiers(dst)
+        for tier in tiers(src) {
+            if let i = merged.firstIndex(where: { $0.sameRate(as: tier) }) {
+                merged[i].requests += tier.requests
+                merged[i].cost += tier.cost
+            } else {
+                merged.append(tier)
+            }
+        }
+        dst.serviceTiers = merged
+        if merged.count > 1 {
+            dst.pin = 0
+            dst.pout = 0
+            dst.pcr = 0
+        }
+    }
+
     private static func mergeTokenModels(_ dst: inout [TokenModelStat], _ src: [TokenModelStat]) {
         for m in src {
             let index: Int?
@@ -860,6 +1007,14 @@ final class SyncManager {
                 index = dst.firstIndex { $0.modelId == nil && $0.name == m.name }
             }
             if let idx = index {
+                if dst[idx].serviceTiers != nil || m.serviceTiers != nil {
+                    mergeServiceTiers(&dst[idx], m)
+                }
+                if let previous = dst[idx].requests, let incoming = m.requests {
+                    dst[idx].requests = previous + incoming
+                } else {
+                    dst[idx].requests = nil
+                }
                 dst[idx].in += m.in
                 dst[idx].out += m.out
                 dst[idx].cr += m.cr
@@ -869,7 +1024,7 @@ final class SyncManager {
                 dst[idx].credits += m.credits
                 dst[idx].cost_cny = (dst[idx].cost_cny ?? 0) + (m.cost_cny ?? 0)
                 // 本机这条没带单价（旧版采集器）而对端带了，就用对端的，免得合并后单价消失
-                if dst[idx].pin == 0 && dst[idx].pout == 0 && (m.pin > 0 || m.pout > 0) {
+                if dst[idx].serviceTiers == nil && dst[idx].pin == 0 && dst[idx].pout == 0 && (m.pin > 0 || m.pout > 0) {
                     dst[idx].pin = m.pin
                     dst[idx].pout = m.pout
                     dst[idx].pcr = m.pcr
@@ -1280,7 +1435,7 @@ final class SyncManager {
         }
     }
 
-    func synchronize(snapshotCommand: SyncCommand,
+    func synchronize(makeSnapshotCommand: @escaping (String, String) -> SyncCommand,
                      completion: @escaping (GitSyncResult) -> Void) {
         guard let cfg = config else {
             completion(GitSyncResult(code: .invalidConfiguration, output: L("同步配置不可用")))
@@ -1292,19 +1447,23 @@ final class SyncManager {
         }
         let dir = Self.resolvedSyncDir(cfg)
         let gitDirectory = (dir as NSString).appendingPathComponent(".git")
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: gitDirectory, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            completion(GitSyncResult(
-                code: .invalidRepository,
-                output: L("同步目录不是普通 Git 仓库：%@", dir)
-            ))
-            return
-        }
-        let lockPath = (gitDirectory as NSString).appendingPathComponent("tokei-sync.lock")
-        let script = Self.transactionScript(snapshotCommand: snapshotCommand, deviceID: deviceID)
-        let transactionTimeout = String(Int(max(1, min(snapshotCommand.transactionTimeout, 3600))))
         DispatchQueue.global(qos: .utility).async {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: gitDirectory, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                DispatchQueue.main.async {
+                    completion(GitSyncResult(
+                        code: .invalidRepository,
+                        output: L("同步目录不是普通 Git 仓库：%@", dir)
+                    ))
+                }
+                return
+            }
+            // Preparing the snapshot can enumerate the Claude desktop quota cache.
+            let snapshotCommand = makeSnapshotCommand(deviceID, dir)
+            let lockPath = (gitDirectory as NSString).appendingPathComponent("tokei-sync.lock")
+            let script = Self.transactionScript(snapshotCommand: snapshotCommand, deviceID: deviceID)
+            let transactionTimeout = String(Int(max(1, min(snapshotCommand.transactionTimeout, 3600))))
             let proc = Process()
             let outputPipe = Pipe()
             if let supervisorExecutable = snapshotCommand.supervisorExecutable {

@@ -29,7 +29,8 @@ class MetricGridRefreshTests(unittest.TestCase):
         source = (ROOT / "tests/swift/MetricGridRefreshCheck.swift.in").read_text(encoding="utf-8")
         cells = source_block(design, "struct MetricCell: View")
         cells += "\n" + source_block(design, "struct RingMetricCell: View")
-        cells += "\n" + source_block(design, "struct EqualHeightGrid: Layout")
+        cells += "\n" + (SRC / "CardGridRows.swift").read_text(encoding="utf-8")
+        cells += "\n" + (SRC / "EqualHeightGrid.swift").read_text(encoding="utf-8")
         identity_marker = "private enum MetricGridCell: Identifiable"
         identity = source_block(panel, identity_marker) if identity_marker in panel else ""
         source = source.replace("/* PRODUCTION_CELLS */", cells)
@@ -42,10 +43,10 @@ class MetricGridRefreshTests(unittest.TestCase):
             env["SDKROOT"] = str(compatible_sdk)
         with tempfile.TemporaryDirectory(prefix="tokei-grid-regression-") as tmp:
             directory = Path(tmp)
-            swift = directory / "check.swift"
+            swift = directory / "main.swift"
             binary = directory / "check"
             swift.write_text(source, encoding="utf-8")
-            compiled = subprocess.run(["swiftc", str(swift), "-o", str(binary)],
+            compiled = subprocess.run(["swiftc", str(swift), str(SRC / "L10n.swift"), "-o", str(binary)],
                                       capture_output=True, text=True, env=env, timeout=60)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             result = subprocess.run([str(binary), str(directory / "renders")],

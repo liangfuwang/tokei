@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct DailyCost: Codable, Identifiable {
@@ -198,6 +199,7 @@ struct HeatDetailCard: View {
 
 struct ModelCost: Codable, Identifiable {
     var name: String
+    var cost_unverified: Bool? = nil
     var cost_cny: Double? = nil
     var cost: Double
     var tool: String
@@ -229,60 +231,58 @@ struct ModelCost: Codable, Identifiable {
     }
 }
 
-struct DashboardData: Codable {
-    var daily: [DailyCost]
-    var models: [ModelCost]
-    var provider_models: [ModelCost]? = nil
-}
-
-struct DashboardPayload: Codable {
-    var daily: [DailyCost]
-    var models: [ModelCost]
-    var provider_models: [ModelCost]? = nil
-    var wrapped: WrappedData
-}
-
-final class DashboardRepository: ObservableObject {
+final class DashboardRepository {
     static let shared = DashboardRepository()
 
-    @Published private(set) var payloads: [String: DashboardPayload] = [:]
+    let heatmapDates = DashboardHeatmapDates()
+    let updates = PassthroughSubject<(WrappedPeriod, DashboardPayload), Never>()
+    private var payloads: [String: DashboardPayload] = [:]
     private var loadedAt: [String: Date] = [:]
-    private var inFlight: Set<String> = []
-    private var forcedReloadPending: Set<String> = []
+    private var revision: UInt64 = 0
+    private var inFlight: [String: UInt64] = [:]
+    private var reloadPending: Set<String> = []
     private let freshness: TimeInterval = 30
 
     func payload(for period: WrappedPeriod) -> DashboardPayload? {
         payloads[period.rawValue]
     }
 
-    func load(_ period: WrappedPeriod, force: Bool = false) {
+    func sourceDidRefresh() {
+        revision &+= 1
+        loadedAt.removeAll()
+    }
+
+    func load(_ period: WrappedPeriod) {
         let key = period.rawValue
-        if !force, let loaded = loadedAt[key], Date().timeIntervalSince(loaded) < freshness {
+        if let loaded = loadedAt[key], Date().timeIntervalSince(loaded) < freshness {
             return
         }
-        guard inFlight.insert(key).inserted else {
-            if force { forcedReloadPending.insert(key) }
+        if let started = inFlight[key] {
+            if started != revision { reloadPending.insert(key) }
             return
         }
 
+        let started = revision
+        inFlight[key] = started
         DispatchQueue.global(qos: .utility).async {
             let result = DataLoader.runScriptRaw(
                 args: ["--dashboard", "--period", key],
                 timeout: 30
             )
             let payload = result.exitCode == 0 && !result.timedOut
-                ? try? JSONDecoder().decode(DashboardPayload.self, from: Data(result.stdout.utf8))
+                ? try? JSONDecoder().decode(DashboardPayload.self, from: result.stdoutData)
                 : nil
             DispatchQueue.main.async {
-                self.inFlight.remove(key)
-                let shouldReload = self.forcedReloadPending.remove(key) != nil
+                self.inFlight.removeValue(forKey: key)
+                let shouldReload = self.reloadPending.remove(key) != nil
                 if let payload {
-                    self.loadedAt[key] = Date()
+                    if started == self.revision { self.loadedAt[key] = Date() }
                     self.payloads[key] = payload
+                    self.updates.send((period, payload))
                 } else {
                     fputs("Tokei dashboard failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n", stderr)
                 }
-                if shouldReload { self.load(period, force: true) }
+                if shouldReload { self.load(period) }
             }
         }
     }
@@ -290,15 +290,16 @@ final class DashboardRepository: ObservableObject {
 
 struct DashboardView: View {
     @ObservedObject var store: Store
-    @ObservedObject private var dashboardRepository = DashboardRepository.shared
-    @State private var daily: [DailyCost] = []
-    @State private var models: [ModelCost] = []
-    @State private var providerModels: [ModelCost] = []
+    var measuring = false
+    /// Opens the year-end receipt story, which is another page of the panel.
+    var onOpenStory: (Int) -> Void = { _ in }
+    private let dashboardRepository = DashboardRepository.shared
+    @State private var days = DashboardDays.empty
+    @State private var topModels: [ModelCost] = []
+    @State private var topProviderModels: [ModelCost] = []
     @State private var wrapped: WrappedData? = nil
-    @State private var baseDaily: [DailyCost] = []
-    @State private var baseModels: [ModelCost] = []
-    @State private var baseProviderModels: [ModelCost] = []
-    @State private var baseWrapped: WrappedData? = nil
+    @State private var base: DashboardPayload?
+    private var baseWrapped: WrappedData? { base?.wrapped }
     @State private var loading = true
     @State private var wrappedPeriod: WrappedPeriod = .all
     @AppStorage("hideProjects") private var hideProjects = false
@@ -319,39 +320,42 @@ struct DashboardView: View {
                 HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }
                     .frame(height: 200)
             } else {
+                // A single permanent entry remains after the home reminder is dismissed.
+                WrappedStoryEntry(years: WrappedStory.selectableYears(base?.wrappedYears ?? [],
+                                                                      defaultYear: WrappedStory.year()),
+                                  action: onOpenStory)
                 if let w = wrapped, w.total_tokens > 0 {
                     WrappedView(data: w, period: $wrappedPeriod) { p in loadWrapped(p) }
                 }
-                if !models.isEmpty {
+                if !topModels.isEmpty {
                     Divider().opacity(0.15)
                     modelSection
                 }
-                if !providerModels.isEmpty {
+                if !topProviderModels.isEmpty {
                     Divider().opacity(0.15)
                     providerModelSection
                 }
-                if !daily.isEmpty {
-                    if let w = wrapped, !w.projects.isEmpty {
-                        Divider().opacity(0.15)
-                        projectsSection(w.projects)
-                    }
+                if !days.rows.isEmpty, let w = wrapped, !w.projects.isEmpty {
                     Divider().opacity(0.15)
-                    heatmapSection
+                    projectsSection(w.projects)
                 }
+                DashboardHeatmap(days: days, calendarDates: dashboardRepository.heatmapDates)
             }
         }
         .onAppear { loadData(showLoading: true) }
         .onChange(of: store.showAllDevices) { _ in applyCachedScope(animated: true) }
         .onChange(of: store.syncEnabled) { _ in applyCachedScope(animated: true) }
-        .onReceive(store.$usage) { _ in
-            applyCachedScope(animated: false)
-            // Provider model days are written by the main refresh. Reload the
-            // lightweight dashboard aggregation after that refresh completes so
-            // z.ai/Cursor model rows stay in sync with the quota cards.
-            dashboardRepository.load(wrappedPeriod, force: true)
+        .onChange(of: store.popoverVisible) { visible in
+            if visible && !measuring { loadData() }
         }
-        .onReceive(dashboardRepository.$payloads) { payloads in
-            guard let payload = payloads[wrappedPeriod.rawValue] else { return }
+        .onChange(of: store.usageRevision) { _ in
+            guard !measuring, store.popoverVisible else { return }
+            applyCachedScope(animated: false)
+            dashboardRepository.load(wrappedPeriod)
+        }
+        .onReceive(dashboardRepository.updates) { update in
+            let (period, payload) = update
+            guard !measuring, period == wrappedPeriod else { return }
             apply(payload, animated: false)
         }
     }
@@ -361,23 +365,22 @@ struct DashboardView: View {
     // MARK: - Model Chart
 
     var modelSection: some View {
-        let sorted = models.sorted { ($0.tokens ?? 0) > ($1.tokens ?? 0) }
-        let top = Array(sorted.prefix(8))
+        let top = topModels
         let maxTokens = Double(top.first?.tokens ?? 1)
         return VStack(alignment: .leading, spacing: 9) {
             Text(L("模型用量")).font(.system(size: Theme.fontSize(13), weight: .bold))
             ForEach(top) { m in
                 StatBar(name: L10n.data(m.name),
                         tokens: m.tokens ?? ((m.in ?? 0) + (m.out ?? 0)),
-                        cost_cny: m.cost_cny, cost: m.cost, maxTokens: maxTokens,
+                        cost_cny: m.cost_cny, cost: m.cost_unverified == true ? nil : m.cost,
+                        maxTokens: maxTokens,
                         tint: modelTint(m.tool))
             }
         }
     }
 
     var providerModelSection: some View {
-        let sorted = providerModels.sorted { ($0.tokens ?? 0) > ($1.tokens ?? 0) }
-        let top = Array(sorted.prefix(8))
+        let top = topProviderModels
         let maxTokens = Double(top.first?.tokens ?? 1)
         return VStack(alignment: .leading, spacing: 9) {
             Text(L("账号 Provider 模型")).font(.system(size: Theme.fontSize(13), weight: .bold))
@@ -413,6 +416,7 @@ struct DashboardView: View {
         case "hermes": return Theme.hermes
         case "zcode": return Theme.zcode
         case "mimocode": return Theme.mimocode
+        case "deveco": return Theme.deveco
         case "openclaw": return Theme.openclaw
         case "pi": return Theme.pi
         case "prime_agent": return Theme.primeAgent
@@ -463,210 +467,13 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Heatmap
-
-    @State private var heatRange = 2  // 0=日(7天) 1=月 2=年
-    @State private var selectedCell: String? = nil
-
-    var heatmapSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(L("活跃热力"))
-                    .font(.system(size: Theme.fontSize(13), weight: .bold))
-                Spacer()
-                Picker("", selection: $heatRange) {
-                    Text(L("周")).tag(0); Text(L("月")).tag(1); Text(L("年")).tag(2)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 120)
-                .controlSize(.mini)
-                .onChange(of: heatRange) { _ in selectedCell = nil }
-            }
-            if heatRange == 0 { weekStrip } else { heatmapGrid }
-            if let sel = selectedCell, let day = daily.first(where: { $0.date == sel }) {
-                heatDetail(day)
-            }
-            heatmapLegend
-        }
-    }
-
-    func heatDetail(_ d: DailyCost) -> HeatDetailCard {
-        HeatDetailCard(day: d) { selectedCell = nil }
-    }
-
-    var weekStrip: some View {
-        let cal = Calendar.current
-        let today = Date()
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd"
-        let dayLabels = Fmt.weekdayLabels
-        let activityMap = Dictionary(uniqueKeysWithValues: daily.map { ($0.date, Double($0.tokens)) })
-        let maxActivity = daily.map { Double($0.tokens) }.max() ?? 1
-
-        return HStack(alignment: .top, spacing: 4) {
-            VStack(spacing: 2) {
-                ForEach(0..<7, id: \.self) { r in
-                    Text(dayLabels[r])
-                        .font(.system(size: Theme.fontSize(8), weight: .medium))
-                        .foregroundStyle(Theme.tTertiary)
-                        .frame(width: 14, height: 20)
-                }
-            }
-            ForEach(0..<1, id: \.self) { _ in
-                VStack(spacing: 2) {
-                    ForEach(0..<7, id: \.self) { i in
-                        let realD = cal.date(byAdding: .day, value: -(6 - i), to: today)!
-                        let ds = fmt.string(from: realD)
-                        let activity = activityMap[ds] ?? 0
-                        let cost = daily.first { $0.date == ds }?.total ?? 0
-                        HStack(spacing: 6) {
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(heatColor(activity: activity, max: maxActivity))
-                                .frame(width: 20, height: 20)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                        .strokeBorder(selectedCell == ds ? Theme.claude : .clear, lineWidth: 1.5)
-                                )
-                                .onTapGesture {
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        selectedCell = selectedCell == ds ? nil : ds
-                                    }
-                                }
-                            Text(String(ds.suffix(5)))
-                                .font(.system(size: Theme.fontSize(9), design: .monospaced))
-                                .foregroundStyle(Theme.tTertiary)
-                                .frame(width: 38, alignment: .leading)
-                            if cost > 0 || (daily.first { $0.date == ds }?.cost_cny ?? 0) > 0 {
-                                Text(nativeMoney(cost, daily.first { $0.date == ds }?.cost_cny))
-                                    .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(Theme.tSecondary)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    var heatmapGrid: some View {
-        let cal = Calendar.current
-        let today = Date()
-        let totalDays: Int = heatRange == 1 ? 35 : 371
-        let startDate = cal.date(byAdding: .day, value: -(totalDays - 1), to: today)!
-        let activityMap = Dictionary(uniqueKeysWithValues: daily.map { ($0.date, Double($0.tokens)) })
-        let maxActivity = daily.map { Double($0.tokens) }.max() ?? 1
-
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd"
-        let dayLabels = Fmt.weekdayLabels
-
-        struct Cell: Identifiable {
-            var id: Int; var row: Int; var col: Int; var activity: Double; var dateStr: String
-        }
-
-        var cells: [Cell] = []
-        let startWeekday = (cal.component(.weekday, from: startDate) + 5) % 7
-        for i in 0..<totalDays {
-            guard let d = cal.date(byAdding: .day, value: i, to: startDate) else { continue }
-            let ds = fmt.string(from: d)
-            let offset = startWeekday + i
-            let row = offset % 7
-            let col = offset / 7
-            cells.append(Cell(id: i, row: row, col: col, activity: activityMap[ds] ?? 0, dateStr: ds))
-        }
-        let cols = (cells.last?.col ?? 0) + 1
-        let cellSize: CGFloat = heatRange == 1 ? 20 : 12
-        let gap: CGFloat = heatRange == 1 ? 3 : 2
-        let radius: CGFloat = heatRange == 1 ? 4 : 2.5
-
-        return HStack(alignment: .top, spacing: 4) {
-            VStack(spacing: gap) {
-                ForEach(0..<7, id: \.self) { r in
-                    Text(dayLabels[r])
-                        .font(.system(size: heatRange == 2 ? 8 : 10, weight: .medium))
-                        .foregroundStyle(Theme.tTertiary)
-                        .frame(width: 16, height: cellSize)
-                }
-            }
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: gap) {
-                        ForEach(0..<cols, id: \.self) { c in
-                            VStack(spacing: gap) {
-                                ForEach(0..<7, id: \.self) { r in
-                                    let cell = cells.first { $0.row == r && $0.col == c }
-                                    let ds = cell?.dateStr ?? ""
-                                    let activity = cell?.activity ?? 0
-                                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                                        .fill(heatColor(activity: activity, max: maxActivity))
-                                        .frame(width: cellSize, height: cellSize)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                                            .strokeBorder(selectedCell == ds ? Theme.claude : .clear, lineWidth: 2)
-                                    )
-                                    .onTapGesture {
-                                        withAnimation(.easeOut(duration: 0.2)) {
-                                            selectedCell = selectedCell == ds ? nil : ds
-                                        }
-                                    }
-                                }
-                            }
-                            .id(c)
-                        }
-                        Color.clear.frame(width: 1, height: 1).id("heatEnd")
-                    }
-                }
-                .onAppear {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        proxy.scrollTo("heatEnd", anchor: .trailing)
-                    }
-                }
-                .onChange(of: heatRange) { _ in
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        proxy.scrollTo("heatEnd", anchor: .trailing)
-                    }
-                }
-            }
-        }
-    }
-
-    static let heatColors: [Color] = [
-        Color(red: 0.18, green: 0.20, blue: 0.24),       // L0: 深灰(无活动)
-        Color(red: 0.45, green: 0.32, blue: 0.22),       // L1: 暗棕
-        Color(red: 0.72, green: 0.42, blue: 0.25),       // L2: 暖铜
-        Color(red: 0.90, green: 0.55, blue: 0.30),       // L3: 亮橙
-        Color(red: 0.98, green: 0.72, blue: 0.35),       // L4: 金黄
-    ]
-
-    func heatColor(activity: Double, max: Double) -> Color {
-        if activity <= 0 || max <= 0 { return Color.primary.opacity(0.04) }
-        let ratio = min(activity / max, 1.0)
-        if ratio < 0.15 { return Self.heatColors[1] }
-        if ratio < 0.35 { return Self.heatColors[2] }
-        if ratio < 0.60 { return Self.heatColors[3] }
-        return Self.heatColors[4]
-    }
-
-    var heatmapLegend: some View {
-        HStack(spacing: 5) {
-            Spacer()
-            Text(L("少")).font(.system(size: Theme.fontSize(10))).foregroundStyle(Theme.tTertiary)
-            ForEach(0..<5, id: \.self) { i in
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(i == 0 ? Color.primary.opacity(0.04) : Self.heatColors[i])
-                    .frame(width: 12, height: 12)
-            }
-            Text(L("多")).font(.system(size: Theme.fontSize(10))).foregroundStyle(Theme.tTertiary)
-        }
-    }
-
     func loadData(showLoading: Bool = false) {
         if let cached = dashboardRepository.payload(for: wrappedPeriod) {
             apply(cached, animated: false)
-        } else if showLoading || (daily.isEmpty && models.isEmpty && providerModels.isEmpty && wrapped == nil) {
+        } else if showLoading || (days.rows.isEmpty && topModels.isEmpty && topProviderModels.isEmpty && wrapped == nil) {
             loading = true
         }
-        dashboardRepository.load(wrappedPeriod)
+        if !measuring { dashboardRepository.load(wrappedPeriod) }
     }
 
     func loadWrapped(_ period: WrappedPeriod) {
@@ -677,33 +484,30 @@ struct DashboardView: View {
     }
 
     func apply(_ payload: DashboardPayload, animated: Bool) {
-        baseDaily = payload.daily
-        baseModels = payload.models
-        baseProviderModels = payload.provider_models ?? []
-        baseWrapped = payload.wrapped
+        base = payload
         applyCachedScope(animated: animated)
         loading = false
     }
 
     func applyCachedScope(animated: Bool) {
         let update = {
-            let fallback = DashboardData(daily: baseDaily, models: baseModels)
             let scoped = scopedUsage()
             let providerUsage = scoped ?? store.localUsage ?? store.usage
             let grokBotModels = grokBotModelsForCurrentScope(usage: providerUsage)
-            providerModels = baseProviderModels.filter { $0.tool != "grok_bot" }
+            topProviderModels = base?.topProviderModels ?? []
             if let scoped {
+                let models = Self.usageModels(from: scoped, period: wrappedPeriod)
+                topModels = DashboardPayload.topEight(models.filter { $0.tool != "grok_bot" } + grokBotModels)
                 let scopedDaily = allDeviceDaily(period: wrappedPeriod)
-                daily = scopedDaily
-                models = Self.dashboardData(from: scoped, period: wrappedPeriod, fallback: fallback)
-                    .models.filter { $0.tool != "grok_bot" } + grokBotModels
-                wrapped = allDeviceWrapped(from: scoped, period: wrappedPeriod, daily: scopedDaily)
+                days = DashboardDays(scopedDaily)
+                wrapped = allDeviceWrapped(from: scoped, period: wrappedPeriod, daily: scopedDaily, models: models)
             } else {
-                daily = baseDaily
-                models = baseModels.filter { $0.tool != "grok_bot" } + grokBotModels
+                let local = base?.topLocalModels ?? []
+                topModels = grokBotModels.isEmpty ? local : DashboardPayload.topEight(local + grokBotModels)
+                days = base?.days ?? .empty
                 wrapped = baseWrapped
             }
-            if !daily.isEmpty || !models.isEmpty || !providerModels.isEmpty
+            if !days.rows.isEmpty || !topModels.isEmpty || !topProviderModels.isEmpty
                 || wrapped != nil {
                 loading = false
             }
@@ -717,7 +521,7 @@ struct DashboardView: View {
 
     private func grokBotModelsForCurrentScope(usage: Usage?) -> [ModelCost] {
         guard let range = usage?.grokBot.quota.usage?.ranges.get(providerRangeKey) else {
-            return baseModels.filter { $0.tool == "grok_bot" }
+            return base?.topGrokModels ?? []
         }
         return range.models.map { model in
             let tokens = model.tokens ?? (model.in + model.out + model.cr + model.cw + model.reason)
@@ -749,15 +553,17 @@ struct DashboardView: View {
 
     private func allDeviceDaily(period: WrappedPeriod) -> [DailyCost] {
         var byDate: [String: DailyCost] = [:]
-        for item in baseDaily {
+        for item in base?.days.rows ?? [] {
             if let existing = byDate[item.date] {
                 byDate[item.date] = Self.mergeDaily(existing, item)
             } else {
                 byDate[item.date] = item
             }
         }
+        let firstDay = Self.firstDay(for: period)
         for snapshot in peerDashboards() {
-            for item in snapshot.daily where Self.includes(dateString: item.date, in: period) {
+            for item in snapshot.daily {
+                if period == .day ? item.date != firstDay : item.date < firstDay { continue }
                 if let existing = byDate[item.date] {
                     byDate[item.date] = Self.mergeDaily(existing, item)
                 } else {
@@ -768,23 +574,34 @@ struct DashboardView: View {
         return byDate.values.sorted { $0.date < $1.date }
     }
 
-    private func allDeviceWrapped(from usage: Usage, period: WrappedPeriod, daily scopedDaily: [DailyCost]) -> WrappedData {
+    private func allDeviceWrapped(from usage: Usage, period: WrappedPeriod, daily scopedDaily: [DailyCost],
+                                  models: [ModelCost]) -> WrappedData {
+        let key = Self.rangeKey(for: period)
+        let localBounds = period == .all ? nil : SyncManager.currentRangeBounds()[key]
         let peerWrapped = store.peers.compactMap { peer -> WrappedData? in
-            guard let dashboard = peer.dashboard,
-                  Self.rangeBoundsMatch(peer.rangeBounds, period: period) else { return nil }
+            guard let dashboard = peer.dashboard else { return nil }
+            if period != .all, localBounds == nil || peer.rangeBounds[key.rawValue] != localBounds { return nil }
             return dashboard.wrapped[period.rawValue]
         }
-        var data = Self.wrappedData(from: usage, period: period, fallback: baseWrapped)
+        let summary = Self.wrappedData(from: usage, period: period, models: models, fallback: baseWrapped)
+        return Self.combinedWrapped(summary, local: baseWrapped, peers: peerWrapped, daily: scopedDaily)
+    }
 
+    /// The annual posters, receipts and dashboard use the same day union,
+    /// streaks, project merging, peak ordering and achievement thresholds.
+    static func combinedWrapped(_ summary: WrappedData, local baseWrapped: WrappedData?,
+                                peers peerWrapped: [WrappedData], daily scopedDaily: [DailyCost]) -> WrappedData {
+        var data = summary
         data.hours = Self.sumArrays(([baseWrapped?.hours ?? []] + peerWrapped.map(\.hours)), count: 24)
         data.weekday = Self.sumArrays(([baseWrapped?.weekday ?? []] + peerWrapped.map(\.weekday)), count: 7)
         data.projects = Self.mergeProjects(([baseWrapped?.projects ?? []] + peerWrapped.map(\.projects)).flatMap { $0 })
         data.max_projs_day = ([baseWrapped?.max_projs_day ?? 0] + peerWrapped.map(\.max_projs_day)).max() ?? 0
         data.night_share = Self.nightShare(from: data.hours)
 
-        let activeDays = scopedDaily.filter { $0.tokens > 0 || $0.total > 0 }.map(\.date).sorted()
+        // allDeviceDaily returns one row per date in chronological order.
+        let activeDays = scopedDaily.filter { $0.tokens > 0 || $0.total > 0 }.map(\.date)
         data.active_days = activeDays.count
-        let streak = Self.streakInfo(activeDays)
+        let streak = DashboardStreak.runs(in: activeDays)
         data.streak_max = streak.max
         data.streak_cur = streak.current
         if let busiest = scopedDaily.max(by: { $0.tokens < $1.tokens }) {
@@ -792,7 +609,7 @@ struct DashboardView: View {
         }
         // 巅峰日 Top 3 按设备维度从 scopedDaily 重算;项目名按日期从本机/peer 原始数据回填
         var peakProjects: [String: [String]] = [:]
-        for payload in [baseWrapped] + peerWrapped.map { Optional($0) } {
+        for payload in [baseWrapped] + peerWrapped.map(Optional.init) {
             for (date, projs) in payload?.day_projects ?? [:] where !projs.isEmpty {
                 peakProjects[date, default: []].append(contentsOf: projs)
             }
@@ -813,35 +630,19 @@ struct DashboardView: View {
         let firstCandidates = ([baseWrapped?.first_day ?? ""] + peerWrapped.map(\.first_day) + activeDays)
             .filter { !$0.isEmpty }
         data.first_day = firstCandidates.min() ?? data.first_day
-        data.period = period.rawValue
+        data.rebuildAchievements(sources: [baseWrapped].compactMap { $0 } + peerWrapped, projectsByDay: peakProjects)
         return data
     }
 
-    static func rangeBoundsMatch(_ peerBounds: [String: RangeBoundary], period: WrappedPeriod) -> Bool {
-        if period == .all { return true }
-        let key = rangeKey(for: period)
-        guard let peer = peerBounds[key.rawValue],
-              let local = SyncManager.currentRangeBounds()[key] else { return false }
-        return peer == local
-    }
-
-    static func dashboardData(from usage: Usage, period: WrappedPeriod, fallback: DashboardData?) -> DashboardData {
-        DashboardData(daily: fallback?.daily ?? [], models: usageModels(from: usage, period: period))
-    }
-
-    static func wrappedData(from usage: Usage, period: WrappedPeriod, fallback: WrappedData?) -> WrappedData {
+    static func wrappedData(from usage: Usage, period: WrappedPeriod, models: [ModelCost], fallback: WrappedData?) -> WrappedData {
         let key = rangeKey(for: period)
         let totalTokens = usageTotalTokens(usage, key)
         let totalCost = usageTotalCost(usage, key)
-        let modelList = usageModels(from: usage, period: period)
-        let top = modelList.max { ($0.tokens ?? 0) < ($1.tokens ?? 0) }
+        let top = models.max { ($0.tokens ?? 0) < ($1.tokens ?? 0) }
         var data = fallback ?? WrappedData()
         data.total_tokens = totalTokens
         data.total_cost = totalCost
-        // 上游 v1.0.57 起 opencode 是 OpenCodeStat（带额度），这里只取 ranges 汇总人民币。
-        data.cost_cny = [usage.deepseekHarness.ranges, usage.opencode.ranges,
-                         usage.workbuddy.ranges, usage.workbuddyAI.ranges, usage.codebuddy.ranges]
-            .reduce(0) { $0 + ($1.get(key).cost_cny ?? 0) }
+        data.cost_cny = usageTotalCNY(usage, key)
         data.top_model = WrappedModel(name: top?.name ?? "-", tokens: top?.tokens ?? 0)
         data.period = period.rawValue
         if data.first_day.isEmpty {
@@ -880,35 +681,6 @@ struct DashboardView: View {
             return fmt.string(from: start)
         case .all:
             return ""
-        }
-    }
-
-    static func includes(dateString: String, in period: WrappedPeriod) -> Bool {
-        guard let start = firstDayString(for: period) else { return true }
-        if period == .day { return dateString == start }
-        return dateString >= start
-    }
-
-    static func firstDayString(for period: WrappedPeriod) -> String? {
-        let today = Date()
-        let cal = Calendar.current
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd"
-        switch period {
-        case .all:
-            return nil
-        case .day:
-            return fmt.string(from: today)
-        case .week:
-            let weekday = cal.component(.weekday, from: today)
-            let daysFromMonday = (weekday + 5) % 7
-            return fmt.string(from: cal.date(byAdding: .day, value: -daysFromMonday, to: today) ?? today)
-        case .month:
-            let start = cal.date(from: cal.dateComponents([.year, .month], from: today)) ?? today
-            return fmt.string(from: start)
-        case .year:
-            let start = cal.date(from: cal.dateComponents([.year], from: today)) ?? today
-            return fmt.string(from: start)
         }
     }
 
@@ -1011,79 +783,44 @@ struct DashboardView: View {
         return Double(night) / Double(total) * 100
     }
 
-    static func streakInfo(_ dates: [String]) -> (max: Int, current: Int) {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd"
-        let days = dates.compactMap { fmt.date(from: $0) }.sorted()
-        guard !days.isEmpty else { return (0, 0) }
-        let cal = Calendar.current
-        var maxRun = 1
-        var run = 1
-        for i in 1..<days.count {
-            let gap = cal.dateComponents([.day], from: days[i - 1], to: days[i]).day ?? 0
-            run = gap == 1 ? run + 1 : 1
-            maxRun = max(maxRun, run)
-        }
-        let today = cal.startOfDay(for: Date())
-        let last = cal.startOfDay(for: days.last ?? today)
-        guard let gapToToday = cal.dateComponents([.day], from: last, to: today).day, gapToToday <= 1 else {
-            return (maxRun, 0)
-        }
-        var current = 1
-        if days.count > 1 {
-            for i in stride(from: days.count - 1, through: 1, by: -1) {
-                let gap = cal.dateComponents([.day], from: days[i - 1], to: days[i]).day ?? 0
-                guard gap == 1 else { break }
-                current += 1
-            }
-        }
-        return (maxRun, current)
-    }
-
     static func usageModels(from usage: Usage, period: WrappedPeriod) -> [ModelCost] {
         let key = rangeKey(for: period)
         var out: [ModelCost] = []
 
+        // Retained request totals survive gaps in older model breakdowns.
+        // Keep verified token shares even when prices cannot be reconciled.
+        func appendChecked(_ rows: [ModelCost], tokens: Int, cost: Double) {
+            let total = rows.reduce(0) { $0 + ($1.tokens ?? 0) }
+            guard total <= tokens else { return }
+            let difference = rows.reduce(0.0) { $0 + $1.cost } - cost
+            let suspect = difference > 0.005 || (total == tokens && difference < -0.005)
+            for var row in rows {
+                if suspect { row.cost_unverified = true }
+                out.append(row)
+            }
+        }
         let claude = usage.claude.ranges.get(key)
-        for model in claude.models where model.total > 0 || model.cost > 0 {
-            out.append(modelCost(name: model.name, cost: model.cost, tool: "claude",
-                                 input: model.in, out: model.out, cr: model.cr, cw: model.cw,
-                                 tokens: model.total))
+        let claudeRows = claude.models.compactMap { model -> ModelCost? in
+            guard model.total > 0 || model.cost > 0 else { return nil }
+            return modelCost(name: model.name, cost: model.cost, tool: "claude",
+                             input: model.in, out: model.out, cr: model.cr, cw: model.cw,
+                             tokens: model.total)
         }
+        appendChecked(claudeRows, tokens: claude.tokens, cost: claude.cost)
 
-        let codex = usage.codex.ranges.get(key)
-        let codexTokens = codex.in + codex.cached + codex.out
-        if !codex.models.isEmpty {
-            for model in codex.models {
+        func appendCodex(_ range: CodexRange, tool: String, label: String) {
+            let rows = range.models.compactMap { model -> ModelCost? in
                 let tokens = model.in + model.cr + model.cw + model.out
-                if tokens > 0 || model.cost > 0 {
-                    out.append(modelCost(name: "\(model.name) (Codex)", cost: model.cost, tool: "codex",
-                                         input: model.in, out: model.out, cr: model.cr, cw: model.cw,
-                                         reason: model.reason, tokens: tokens))
-                }
+                guard tokens > 0 || model.cost > 0 else { return nil }
+                return modelCost(name: "\(model.name) (\(label))", cost: model.cost, tool: tool,
+                                 input: model.in, out: model.out, cr: model.cr, cw: model.cw,
+                                 reason: model.reason, tokens: tokens)
             }
-        } else if codexTokens > 0 || codex.cost > 0 {
-            out.append(modelCost(name: "GPT-5.5 (Codex)", cost: codex.cost, tool: "codex",
-                                 input: codex.in + codex.cached, out: codex.out,
-                                 reason: codex.reason, tokens: codexTokens))
+            appendChecked(rows, tokens: range.tokens, cost: range.cost)
         }
-
+        appendCodex(usage.codex.ranges.get(key), tool: "codex", label: "Codex")
         if let reserve = usage.codex.reserveRanges?.get(key) {
-            let reserveTokens = reserve.in + reserve.cached + reserve.out
-            if !reserve.models.isEmpty {
-                for model in reserve.models {
-                    let tokens = model.in + model.cr + model.cw + model.out
-                    if tokens > 0 || model.cost > 0 {
-                        out.append(modelCost(name: "\(model.name) (Codex Reserve)", cost: model.cost, tool: "codex_reserve",
-                                             input: model.in, out: model.out, cr: model.cr, cw: model.cw,
-                                             reason: model.reason, tokens: tokens))
-                    }
-                }
-            } else if reserveTokens > 0 || reserve.cost > 0 {
-                out.append(modelCost(name: "Luna Reserve (Codex Reserve)", cost: reserve.cost, tool: "codex_reserve",
-                                     input: reserve.in + reserve.cached, out: reserve.out,
-                                     reason: reserve.reason, tokens: reserveTokens))
-            }
+            appendCodex(reserve, tool: "codex_reserve", label: "Codex Reserve")
         }
 
         let gemini = usage.gemini.ranges.get(key)
@@ -1135,7 +872,9 @@ struct DashboardView: View {
         appendTokenModels(usage.hermes.ranges.get(key).models, tool: "hermes", suffix: "Hermes", to: &out)
         appendTokenModels(usage.zcode.ranges.get(key).models, tool: "zcode", suffix: "ZCode", to: &out)
         appendTokenModels(usage.mimocode.ranges.get(key).models, tool: "mimocode", suffix: "MiMoCode", to: &out)
-        appendTokenModels(usage.openclaw.ranges.get(key).models, tool: "openclaw", suffix: "OpenClaw", to: &out)
+        appendTokenModels(usage.deveco.ranges.get(key).models, tool: "deveco", suffix: "DevEco Code", to: &out)
+        appendTokenModels(usage.openclaw.ranges.get(key).models, tool: "openclaw", suffix: "OpenClaw",
+                          reasonIncludedInOutput: true, to: &out)
         appendTokenModels(usage.pi.ranges.get(key).models, tool: "pi", suffix: "Pi", to: &out)
         appendTokenModels(usage.prime_agent.ranges.get(key).models, tool: "prime_agent", suffix: "Prime Agent", to: &out)
         appendTokenModels(usage.workbuddy.ranges.get(key).models, tool: "workbuddy", suffix: "WorkBuddy", to: &out)
@@ -1192,51 +931,27 @@ struct DashboardView: View {
     }
 
     static func usageTotalTokens(_ usage: Usage, _ key: RangeKey) -> Int {
-        let claude = usage.claude.ranges.get(key)
-        let codex = usage.codex.ranges.get(key)
-        let reserve = usage.codex.reserveRanges?.get(key) ?? CodexRange()
-        let gemini = usage.gemini.ranges.get(key)
-        let grok = usage.grok.ranges.get(key)
-        let qoderwork = usage.qoderwork.ranges.get(key)
-        let qoder = usage.qoder.ranges.get(key)
-        let qodercli = usage.qodercli.ranges.get(key)
-        let qodercliCN = usage.qodercliCN.ranges.get(key)
-        return claude.in + claude.out + claude.cr + claude.cw
-            + codex.tokens
-            + reserve.tokens
-            + gemini.in + gemini.cached + gemini.out + gemini.thoughts
-            + (grok.usage_available ? grok.tokens : 0)
-            + qoderwork.in + qoderwork.out
-            + qoder.in + qoder.cached + qoder.out
-            + qodercli.totalTokens
-            + qodercliCN.totalTokens
-            + hermesTotal(usage.hermes.ranges.get(key))
-            + tokenUsageTotal(usage.zcode.ranges.get(key))
-            + tokenUsageTotal(usage.mimocode.ranges.get(key))
-            + openClawTotal(usage.openclaw.ranges.get(key))
-            + tokenUsageTotal(usage.pi.ranges.get(key))
-            + tokenUsageTotal(usage.workbuddy.ranges.get(key))
-            + tokenUsageTotal(usage.workbuddyAI.ranges.get(key))
-            + tokenUsageTotal(usage.codebuddy.ranges.get(key))
-            + tokenUsageTotal(usage.deepseekHarness.ranges.get(key))
-            + tokenUsageTotal(usage.opencode.ranges.get(key))
-            + tokenUsageTotal(usage.qwencode.ranges.get(key))
-            + tokenUsageTotal(usage.kimicode.ranges.get(key))
-            + tokenUsageTotal(usage.musecode.ranges.get(key), reasonIncludedInOutput: true)
-            + tokenUsageTotal(usage.cmdcode.ranges.get(key))
-            + tokenUsageTotal(usage.copilot.ranges.get(key))
-            + tokenUsageTotal(usage.devin.ranges.get(key))
-            + tokenUsageTotal(usage.minimax.ranges.get(key))
+        usage.dashboardTools(key).values.reduce(0) { $0 + $1.total }
+    }
+
+    static func usageTotalCNY(_ usage: Usage, _ key: RangeKey) -> Double {
+        [usage.deepseekHarness.ranges, usage.opencode.ranges,
+         usage.workbuddy.ranges, usage.workbuddyAI.ranges, usage.codebuddy.ranges]
+            .reduce(0) { $0 + ($1.get(key).cost_cny ?? 0) }
     }
 
     static func usageTotalCost(_ usage: Usage, _ key: RangeKey) -> Double {
-        usage.claude.ranges.get(key).cost
+        // Only local Grok inference belongs in device totals, never the account feeds.
+        let grok = usage.grok.ranges.get(key)
+        return usage.claude.ranges.get(key).cost
+            + (grok.usage_available ? grok.cost : 0)
             + usage.codex.ranges.get(key).cost
             + (usage.codex.reserveRanges?.get(key).cost ?? 0)
             + usage.gemini.ranges.get(key).cost
             + usage.hermes.ranges.get(key).cost
             + usage.zcode.ranges.get(key).cost
             + usage.mimocode.ranges.get(key).cost
+            + usage.deveco.ranges.get(key).cost
             + usage.openclaw.ranges.get(key).cost
             + usage.pi.ranges.get(key).cost
              + usage.prime_agent.ranges.get(key).cost
@@ -1254,21 +969,6 @@ struct DashboardView: View {
             + usage.minimax.ranges.get(key).cost
     }
 
-    static func tokenUsageTotal(
-        _ r: TokenUsageRange,
-        reasonIncludedInOutput: Bool = false
-    ) -> Int {
-        r.in + r.out + r.cr + r.cw + (reasonIncludedInOutput ? 0 : r.reason)
-    }
-
-    static func hermesTotal(_ r: HermesRange) -> Int {
-        r.in + r.out + r.cr + r.cw + r.reason
-    }
-
-    static func openClawTotal(_ r: OpenClawRange) -> Int {
-        r.in + r.out + r.cr + r.cw + r.reason
-    }
-
     static func tokenModelTotal(
         _ m: TokenModelStat,
         reasonIncludedInOutput: Bool = false
@@ -1278,7 +978,7 @@ struct DashboardView: View {
 
     static func runScript(_ args: [String]) -> Data {
         let result = DataLoader.runScriptRaw(args: args, timeout: 90)
-        return Data(result.stdout.utf8)
+        return result.stdoutData
     }
 
 }

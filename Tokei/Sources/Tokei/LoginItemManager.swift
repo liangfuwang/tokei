@@ -146,12 +146,11 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
 
 enum LoginItemServiceFactory {
     static func make() -> LoginItemServicing {
-        let fallback = LaunchAgentLoginItemService()
-        if fallback.hasConfiguration {
-            return fallback
+        let agent = LaunchAgentLoginItemService()
+        if agent.hasConfiguration || SMAppService.mainApp.status == .notFound {
+            return agent
         }
-        let service = SMAppService.mainApp
-        return service.status == .notFound ? fallback : service
+        return SMAppService.mainApp
     }
 }
 
@@ -166,50 +165,19 @@ private enum LoginItemManagerError: LocalizedError {
     }
 }
 
-@MainActor
-final class LoginItemManager: ObservableObject {
-    static let shared = LoginItemManager()
-    nonisolated static let requestedDefaultsKey = "launchAtLoginRequested"
+// Process.waitUntilExit() can pump its caller's run loop. Never run launchctl
+// inside SwiftUI layout or the one-time initializer of LoginItemManager.shared.
+private actor LoginItemWorker {
+    private let makeService: @Sendable () -> LoginItemServicing
+    private lazy var service = makeService()
 
-    @Published private(set) var enabled = false
-    @Published private(set) var requiresApproval = false
-    @Published private(set) var errorMessage: String?
-
-    private let service: LoginItemServicing
-    private let defaults: UserDefaults
-
-    private init() {
-        service = LoginItemServiceFactory.make()
-        defaults = .standard
-        refresh()
-        repairRegistrationIfNeeded()
+    init(makeService: @escaping @Sendable () -> LoginItemServicing) {
+        self.makeService = makeService
     }
 
-    init(service: LoginItemServicing, defaults: UserDefaults) {
-        self.service = service
-        self.defaults = defaults
-        refresh()
-        repairRegistrationIfNeeded()
-    }
+    func status() -> SMAppService.Status { service.status }
 
-    func refresh() {
-        let status = service.status
-        enabled = status == .enabled || status == .requiresApproval
-        requiresApproval = status == .requiresApproval
-        if enabled {
-            defaults.set(true, forKey: Self.requestedDefaultsKey)
-            if status == .enabled {
-                errorMessage = nil
-            }
-        } else if status == .notFound,
-                  defaults.bool(forKey: Self.requestedDefaultsKey) {
-            errorMessage = LoginItemManagerError.applicationNotFound.localizedDescription
-        }
-    }
-
-    func setEnabled(_ shouldEnable: Bool) {
-        errorMessage = nil
-        defaults.set(shouldEnable, forKey: Self.requestedDefaultsKey)
+    func setEnabled(_ shouldEnable: Bool) -> (status: SMAppService.Status, error: Error?) {
         do {
             switch (shouldEnable, service.status) {
             case (true, .notRegistered):
@@ -221,29 +189,82 @@ final class LoginItemManager: ObservableObject {
             default:
                 break
             }
+            return (service.status, nil)
         } catch {
-            errorMessage = error.localizedDescription
+            return (service.status, error)
         }
-        refresh()
-        scheduleRefresh()
+    }
+}
+
+@MainActor
+final class LoginItemManager: ObservableObject {
+    static let shared = LoginItemManager(defaults: .standard) { LoginItemServiceFactory.make() }
+    nonisolated static let requestedDefaultsKey = "launchAtLoginRequested"
+
+    @Published private(set) var enabled: Bool
+    @Published private(set) var requiresApproval = false
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var isChanging = false
+
+    private let worker: LoginItemWorker
+    private let defaults: UserDefaults
+    private var pendingStatusRead: UUID?
+    private var needsInitialCheck = true
+
+    init(defaults: UserDefaults, makeService: @escaping @Sendable () -> LoginItemServicing) {
+        self.worker = LoginItemWorker(makeService: makeService)
+        self.defaults = defaults
+        self.enabled = defaults.bool(forKey: Self.requestedDefaultsKey)
     }
 
-    @discardableResult
-    func repairRegistrationIfNeeded() -> Bool {
-        guard defaults.bool(forKey: Self.requestedDefaultsKey),
-              service.status == .notRegistered else {
-            refresh()
-            return false
+    // Only the visible settings page requests a read. An explicit toggle wins
+    // over an older result, including a pending first-time repair.
+    func refreshInBackground() async {
+        guard !isChanging, pendingStatusRead == nil else { return }
+        let ticket = UUID()
+        pendingStatusRead = ticket
+        let status = await worker.status()
+        guard pendingStatusRead == ticket else { return }
+        pendingStatusRead = nil
+        if needsInitialCheck {
+            needsInitialCheck = false
+            if status == .notRegistered && defaults.bool(forKey: Self.requestedDefaultsKey) {
+                await setEnabled(true)
+                return
+            }
         }
-        do {
-            try service.register()
-            errorMessage = nil
-        } catch {
-            errorMessage = error.localizedDescription
+        apply(status)
+    }
+
+    private func apply(_ status: SMAppService.Status) {
+        let isEnabled = status == .enabled || status == .requiresApproval
+        if enabled != isEnabled { enabled = isEnabled }
+        let needsApproval = status == .requiresApproval
+        if requiresApproval != needsApproval { requiresApproval = needsApproval }
+        if isEnabled {
+            if !defaults.bool(forKey: Self.requestedDefaultsKey) {
+                defaults.set(true, forKey: Self.requestedDefaultsKey)
+            }
+            if status == .enabled && errorMessage != nil { errorMessage = nil }
+        } else if status == .notFound, defaults.bool(forKey: Self.requestedDefaultsKey) {
+            let message = LoginItemManagerError.applicationNotFound.localizedDescription
+            if errorMessage != message { errorMessage = message }
         }
-        refresh()
+    }
+
+    func setEnabled(_ shouldEnable: Bool) async {
+        guard !isChanging else { return }
+        isChanging = true
+        pendingStatusRead = nil
+        needsInitialCheck = false
+        errorMessage = nil
+        defaults.set(shouldEnable, forKey: Self.requestedDefaultsKey)
+        enabled = shouldEnable
+        let result = await worker.setEnabled(shouldEnable)
+        errorMessage = result.error?.localizedDescription
+        apply(result.status)
+        isChanging = false
         scheduleRefresh()
-        return enabled
     }
 
     func openSystemSettings() {
@@ -251,8 +272,9 @@ final class LoginItemManager: ObservableObject {
     }
 
     private func scheduleRefresh() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.refresh()
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            await self?.refreshInBackground()
         }
     }
 }

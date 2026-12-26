@@ -18,6 +18,8 @@ export interface QuotaHistoryPoint {
   claudeWeekRemaining?: number;
   claudeFableWeekRemaining?: number;
   codexWeekRemaining?: number;
+  codexReadingAt?: number;
+  codexWeekResetAt?: number;
   claudeActivity: QuotaModelActivity[];
   codexActivity: QuotaModelActivity[];
   antigravityRemaining?: Record<string, number>;
@@ -28,6 +30,8 @@ export interface QuotaCapture {
   claudeWeekRemaining?: number;
   claudeFableWeekRemaining?: number;
   codexWeekRemaining?: number;
+  codexReadingAt?: number;
+  codexWeekResetAt?: number;
   claudeModelTotals: Map<string, number>;
   codexModelTotals: Map<string, number>;
   antigravityRemaining?: Record<string, number>;
@@ -113,6 +117,8 @@ function decodePoint(value: unknown): QuotaHistoryPoint | null {
     claudeWeekRemaining: finite(value.claudeWeekRemaining),
     claudeFableWeekRemaining: finite(value.claudeFableWeekRemaining),
     codexWeekRemaining: finite(value.codexWeekRemaining),
+    codexWeekResetAt: integer(value.codexWeekResetAt),
+    codexReadingAt: integer(value.codexReadingAt),
     claudeActivity: decodeActivity(value.claudeActivity),
     codexActivity: decodeActivity(value.codexActivity),
     antigravityRemaining: decodeWindows(value.antigravityRemaining),
@@ -149,36 +155,48 @@ function decodeState(text: string | null): QuotaHistoryState {
   };
 }
 
-const encodeActivity = (list: QuotaModelActivity[]) =>
-  list.map((item) => ({ model: item.model, tokenDelta: Math.trunc(item.tokenDelta) }));
+// A new minute only changes the two ends of the seven-day history. Keep serialized
+// complete hours while their immutable points are alive; recheck contents on clock rollback.
+const encodedHours = new WeakMap<QuotaHistoryPoint, { points: QuotaHistoryPoint[]; json: string }>();
 
-const encodeTotals = (totals: Map<string, number>) =>
-  Object.fromEntries([...totals].map(([model, total]) => [model, Math.trunc(total)]));
+function encodeWithCachedHours(metadata: string, points: QuotaHistoryPoint[]): string {
+  const parts = [metadata.slice(0, -1), ',"points":['];
+  for (let start = 0; start < points.length;) {
+    if (start > 0) parts.push(",");
+    const first = points[start];
+    const cached = encodedHours.get(first);
+    if (cached && cached.points.every((point, i) => point === points[start + i])) {
+      parts.push(cached.json);
+      start += cached.points.length;
+      continue;
+    }
+    const hourEnd = (Math.floor(first.timestamp / 3600) + 1) * 3600;
+    let end = start + 1;
+    while (end < points.length && points[end].timestamp < hourEnd) end++;
+    const block = points.slice(start, end);
+    const json = JSON.stringify(block).slice(1, -1);
+    if (end < points.length) encodedHours.set(first, { points: block, json });
+    parts.push(json);
+    start = end;
+  }
+  parts.push("]}");
+  return parts.join("");
+}
 
-/**
- * 写成 Swift JSONEncoder 能解的样子：非可选字段（含空数组、空字典、false）一律写出，
- * 可选值没有就整个键不写；整数字段保证是整数（Swift 的 Int 不收 1.5）。
- */
+/** Both decoding and capture normalize integer fields before points enter the store. */
 function encodeState(state: QuotaHistoryState): string {
-  return JSON.stringify({
+  const metadata = {
     version: 1,
-    points: state.points.map((point) => ({
-      timestamp: Math.trunc(point.timestamp),
-      claudeFiveHourRemaining: point.claudeFiveHourRemaining,
-      claudeWeekRemaining: point.claudeWeekRemaining,
-      claudeFableWeekRemaining: point.claudeFableWeekRemaining,
-      codexWeekRemaining: point.codexWeekRemaining,
-      claudeActivity: encodeActivity(point.claudeActivity),
-      codexActivity: encodeActivity(point.codexActivity),
-      antigravityRemaining: point.antigravityRemaining,
-    })),
-    lastClaudeModelTotals: encodeTotals(state.lastClaudeModelTotals),
-    lastCodexModelTotals: encodeTotals(state.lastCodexModelTotals),
+    lastClaudeModelTotals: Object.fromEntries(state.lastClaudeModelTotals),
+    lastCodexModelTotals: Object.fromEntries(state.lastCodexModelTotals),
     hasClaudeBaseline: state.hasClaudeBaseline,
     hasCodexBaseline: state.hasCodexBaseline,
     claudeBaselineDay: state.claudeBaselineDay,
     codexBaselineDay: state.codexBaselineDay,
-  });
+  };
+  // Small histories fit in a single inexpensive serialization.
+  if (state.points.length <= 180) return JSON.stringify({ ...metadata, points: state.points });
+  return encodeWithCachedHours(JSON.stringify(metadata), state.points);
 }
 
 // ---------- 内存里的单例（QuotaHistoryStore.shared） ----------
@@ -186,6 +204,7 @@ function encodeState(state: QuotaHistoryState): string {
 let state: QuotaHistoryState | null = null;
 let loading: Promise<QuotaHistoryState> | null = null;
 let published: QuotaHistoryPoint[] = [];
+let needsSave = false;
 let queue: Promise<void> = Promise.resolve();
 const listeners = new Set<() => void>();
 
@@ -213,12 +232,6 @@ function ensureLoaded(): Promise<QuotaHistoryState> {
       });
   }
   return loading;
-}
-
-function save(current: QuotaHistoryState): Promise<void> {
-  return writeTokeiFile(FILE_NAME, encodeState(current)).catch((err) => {
-    console.error("Tokei quota history write failed:", err);
-  });
 }
 
 /** 本地时区当天零点的 Unix 秒（Calendar.current.startOfDay）。 */
@@ -288,6 +301,8 @@ function merge(existing: QuotaHistoryPoint, incoming: QuotaHistoryPoint): QuotaH
     claudeWeekRemaining: incoming.claudeWeekRemaining ?? existing.claudeWeekRemaining,
     claudeFableWeekRemaining: incoming.claudeFableWeekRemaining ?? existing.claudeFableWeekRemaining,
     codexWeekRemaining: incoming.codexWeekRemaining ?? existing.codexWeekRemaining,
+    codexWeekResetAt: incoming.codexWeekRemaining === undefined ? existing.codexWeekResetAt : incoming.codexWeekResetAt,
+    codexReadingAt: incoming.codexWeekRemaining === undefined ? existing.codexReadingAt : incoming.codexReadingAt,
     claudeActivity: mergeActivity(existing.claudeActivity, incoming.claudeActivity),
     codexActivity: mergeActivity(existing.codexActivity, incoming.codexActivity),
     antigravityRemaining: decodeWindows({ ...existing.antigravityRemaining, ...incoming.antigravityRemaining }),
@@ -305,6 +320,8 @@ function samePoint(a: QuotaHistoryPoint, b: QuotaHistoryPoint): boolean {
     a.claudeWeekRemaining === b.claudeWeekRemaining &&
     a.claudeFableWeekRemaining === b.claudeFableWeekRemaining &&
     a.codexWeekRemaining === b.codexWeekRemaining &&
+    a.codexWeekResetAt === b.codexWeekResetAt &&
+    a.codexReadingAt === b.codexReadingAt &&
     JSON.stringify(a.antigravityRemaining) === JSON.stringify(b.antigravityRemaining) &&
     sameActivity(a.claudeActivity, b.claudeActivity) &&
     sameActivity(a.codexActivity, b.codexActivity)
@@ -318,9 +335,8 @@ function record(current: QuotaHistoryState, capture: QuotaCapture, date: Date): 
   const cutoff = minute - RETENTION_SECONDS;
   let changed = false;
 
-  const retained = current.points.filter((point) => point.timestamp >= cutoff);
-  if (retained.length !== current.points.length) {
-    current.points = retained;
+  if (current.points.length && current.points[0].timestamp < cutoff) {
+    current.points = current.points.slice(firstAtOrAfter(current.points, cutoff));
     changed = true;
   }
 
@@ -345,6 +361,8 @@ function record(current: QuotaHistoryState, capture: QuotaCapture, date: Date): 
     claudeWeekRemaining: normalized(capture.claudeWeekRemaining),
     claudeFableWeekRemaining: normalized(capture.claudeFableWeekRemaining),
     codexWeekRemaining: normalized(capture.codexWeekRemaining),
+    codexWeekResetAt: capture.codexWeekRemaining === undefined ? undefined : capture.codexWeekResetAt,
+    codexReadingAt: capture.codexWeekRemaining === undefined ? undefined : capture.codexReadingAt,
     claudeActivity,
     codexActivity,
     antigravityRemaining: decodeWindows(capture.antigravityRemaining),
@@ -359,16 +377,26 @@ function record(current: QuotaHistoryState, capture: QuotaCapture, date: Date): 
     incoming.codexActivity.length > 0;
 
   if (hasUsefulData) {
-    const lastIndex = current.points.length - 1;
-    if (lastIndex >= 0 && current.points[lastIndex].timestamp === minute) {
-      const merged = merge(current.points[lastIndex], incoming);
-      if (!samePoint(merged, current.points[lastIndex])) {
-        current.points = [...current.points.slice(0, lastIndex), merged];
+    const points = current.points;
+    const last = points[points.length - 1];
+    // Normally append or replace the last minute. Keep the timeline sorted if the clock moves back.
+    if (!last || last.timestamp < minute) {
+      current.points = [...points, incoming];
+      changed = true;
+    } else {
+      const index = last.timestamp === minute ? points.length - 1 : firstAtOrAfter(points, minute);
+      const existing = points[index];
+      if (existing.timestamp === minute) {
+        const merged = merge(existing, incoming);
+        if (!samePoint(merged, existing)) {
+          current.points = points.slice();
+          current.points[index] = merged;
+          changed = true;
+        }
+      } else {
+        current.points = [...points.slice(0, index), incoming, ...points.slice(index)];
         changed = true;
       }
-    } else {
-      current.points = [...current.points, incoming];
-      changed = true;
     }
   }
 
@@ -386,19 +414,55 @@ function remaining(used: unknown, stale: unknown): number | undefined {
   return value === undefined ? undefined : 100 - value;
 }
 
+export function historyAccountID(item: ProviderQuotaStat): string | undefined {
+  return item.account && item.account_id && /^[0-9a-f]{64}$/.test(item.account_id) ? item.account_id : undefined;
+}
+
+export function historyAccountIDs(points: QuotaHistoryPoint[]): string[] {
+  const ids = new Set<string>();
+  for (const point of points) {
+    if (!point.antigravityRemaining) continue;
+    for (const key of Object.keys(point.antigravityRemaining)) {
+      if (!key.endsWith("-weekly")) continue;
+      if (key.startsWith("antigravity-")) ids.add("");
+      else if (/^[0-9a-f]{64}:antigravity-/.test(key)) ids.add(key.slice(0, 64));
+    }
+  }
+  return [...ids].sort();
+}
+
+export function accountHistory(points: QuotaHistoryPoint[], id: string): QuotaHistoryPoint[] {
+  if (!id) return points;
+  const prefix = id + ":";
+  const result: QuotaHistoryPoint[] = [];
+  for (const point of points) {
+    if (!point.antigravityRemaining) continue;
+    const windows: Record<string, number> = {};
+    for (const [key, remaining] of Object.entries(point.antigravityRemaining)) {
+      if (key.startsWith(prefix)) windows[key.slice(prefix.length)] = remaining;
+    }
+    if (Object.keys(windows).length) result.push({ timestamp: point.timestamp, antigravityRemaining: windows,
+      claudeActivity: [], codexActivity: [] });
+  }
+  return result;
+}
+
 export function quotaCapture(usage: Usage, now = Date.now() / 1000): QuotaCapture {
   const claude = usage.claude;
   const codex = usage.codex;
   const quota = usage.antigravity as ProviderQuotaStat | undefined;
   const antigravityRemaining: Record<string, number> = {};
-  if (quota?.available && !quota.stale) {
-    for (const window of quota.windows ?? []) {
+  for (const item of quota?.accounts ?? (quota ? [quota] : [])) {
+    if (!item.available || item.stale) continue;
+    const id = historyAccountID(item);
+    if (!id && (item.account || quota?.mixed_since || (quota?.accounts?.length ?? 0) > 1)) continue;
+    for (const window of item.windows ?? []) {
       const used = finite(window.used_pct);
       const reset = finite(window.reset);
       if (!window.id?.startsWith("antigravity-") || !window.id.endsWith("-weekly") ||
           window.usage_known === false || used === undefined || used < 0 || used > 100 ||
           (reset !== undefined && reset <= now)) continue;
-      antigravityRemaining[window.id] = 100 - used;
+      antigravityRemaining[id ? id + ":" + window.id : window.id] = 100 - used;
     }
   }
   const claudeModelTotals = new Map<string, number>();
@@ -417,6 +481,8 @@ export function quotaCapture(usage: Usage, now = Date.now() / 1000): QuotaCaptur
     claudeWeekRemaining: remaining(claude?.q7, claude?.q7_stale),
     claudeFableWeekRemaining: remaining(claude?.qf, claude?.qf_stale),
     codexWeekRemaining: remaining(codex?.pw, codex?.pw_stale),
+    codexWeekResetAt: integer(codex?.rw),
+    codexReadingAt: integer(codex?.q_updated),
     claudeModelTotals,
     codexModelTotals,
     antigravityRemaining: decodeWindows(antigravityRemaining),
@@ -439,9 +505,14 @@ export function recordQuotaHistory(usage: Usage): Promise<void> {
   queue = queue
     .then(async () => {
       const current = await ensureLoaded();
+      const previous = current.points;
       if (record(current, capture, at)) {
-        publish();
-        await save(current);
+        needsSave = true;
+        if (current.points !== previous) publish();
+      }
+      if (needsSave) {
+        await writeTokeiFile(FILE_NAME, encodeState(current));
+        needsSave = false;
       }
     })
     .catch((err) => {
@@ -463,9 +534,21 @@ export function quotaHistoryPoints(): QuotaHistoryPoint[] {
   return published;
 }
 
+export function firstAtOrAfter(points: QuotaHistoryPoint[], since: number): number {
+  let low = 0;
+  let high = points.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (points[mid].timestamp < since) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 /** QuotaHistoryStore.points(since:)：since 为 Unix 秒。 */
 export function quotaHistoryPointsSince(points: QuotaHistoryPoint[], since: number): QuotaHistoryPoint[] {
-  return points.filter((point) => point.timestamp >= since);
+  if (points !== published || Number.isNaN(since)) return points.filter(point => point.timestamp >= since);
+  return points.slice(firstAtOrAfter(points, since));
 }
 
 export function subscribeQuotaHistory(listener: () => void): () => void {

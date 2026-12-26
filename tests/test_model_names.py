@@ -27,6 +27,34 @@ class ModelNameTests(unittest.TestCase):
                                                expected[0] * 0.2 + expected[2] * 0.6 + expected[1] * 0.015)
         self.assertEqual(USAGE.nice_model("openai/gpt-6-astra-pro"), "GPT-6 Astra Pro")
 
+    def test_codex_sync_id_is_stable_across_price_catalogs(self):
+        model = "gpt-9.1-terra"
+        model_id = "openai/" + model
+        usage = {model: {"in": 100, "cost": 0.25}}
+
+        def snapshot(catalog):
+            with mock.patch.object(USAGE, "_PRICING_DB", catalog), \
+                 mock.patch.object(USAGE, "_CATALOG_INDEX", None):
+                return USAGE._format_token_models(usage, price_model=USAGE._codex_price_model)[0]
+
+        old = snapshot({})
+        new = snapshot({model_id: {"in": 2, "out": 10, "cache_read": 0.1}})
+        self.assertEqual((old["model_id"], new["model_id"]), (model_id, model_id))
+        self.assertEqual(old["pref"], "GPT-6.1 Terra")
+        self.assertIsNone(new["pref"])
+        for row in (old, new):
+            self.assertEqual((row["in"], row["cost"]), (100, 0.25))
+
+    def test_gpt_aliases_do_not_absorb_an_explicit_other_provider(self):
+        models = {
+            "gpt-9.1-terra": {"in": 10},
+            "openai/gpt-9.1-terra": {"in": 20},
+            "other/gpt-9.1-terra": {"in": 40},
+        }
+        rows = USAGE._format_token_models(models, include_prices=False)
+        self.assertEqual({row["model_id"]: row["in"] for row in rows},
+                         {"openai/gpt-9.1-terra": 30, "other/gpt-9.1-terra": 40})
+
     def test_alias_buckets_merge_without_changing_usage_or_cost(self):
         models = {
             "gpt-6-astra": {"in": 100, "out": 10, "cr": 900, "cw": 2, "reason": 4, "cost": 6.2},
@@ -95,6 +123,25 @@ class ModelNameTests(unittest.TestCase):
             )
         finally:
             USAGE._PRICING_DB = old_pricing
+
+    def test_slug_index_preserves_precedence_and_refreshes_with_the_catalog(self):
+        slug = "provider/model-2026"
+        first = {"provider/first": {"canonical_slug": slug.upper()},
+                 "provider/second": {"canonical_slug": slug},
+                 "provider/plain": {"canonical_slug": "plain-alias"}}
+        with mock.patch.object(USAGE, "_CATALOG_INDEX", None):
+            with mock.patch.object(USAGE, "_PRICING_DB", first), \
+                 mock.patch.object(USAGE, "_normalize", wraps=USAGE._normalize) as normalize:
+                self.assertEqual(USAGE._model_identity_id(slug), "provider/first")
+                self.assertEqual(USAGE._model_identity_id("plain-alias"), "provider/plain")
+                for i in range(25):
+                    name = f"private/unknown-{i}"
+                    self.assertEqual(USAGE._model_identity_id(name), name)
+                self.assertEqual(normalize.call_args_list.count(mock.call(slug.upper())), 1)
+                first[slug] = {}
+                self.assertEqual(USAGE._model_identity_id(slug), slug)
+            with mock.patch.object(USAGE, "_PRICING_DB", {"provider/new": {"canonical_slug": slug}}):
+                self.assertEqual(USAGE._model_identity_id(slug), "provider/new")
 
     def test_gateway_prefixed_muse_models_resolve_to_meta_pricing(self):
         self.assertEqual(USAGE._normalize("muse-spark-1.3-contributor"),

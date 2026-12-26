@@ -57,6 +57,28 @@ class AutoPricingTests(unittest.TestCase):
         self.assertEqual(p["long_context"], {"threshold": 272000, "in": 2, "out": 7.5, "cache_read": .1})
         self.assertEqual(prices["openai/gpt-5.4-mini"]["out"], 4.5)
 
+    def test_fast_and_ultrafast_before_batch_cannot_replace_standard_prices(self):
+        page = PAGE.split("### Fast pricing data", 1)[0].replace("### Batch pricing data", """### Fast pricing data
+
+| Model | Input | Output | Cached input |
+| --- | --- | --- | --- |
+| gpt-9.1-terra | $2.00 | $10.00 | $0.10 |
+
+### Ultrafast pricing data
+
+| Model | Input | Output | Cached input |
+| --- | --- | --- | --- |
+| gpt-5.4-mini | $4.50 | $27.00 | $0.45 |
+
+### Batch pricing data""") + "Short context: ≤272K input tokens."
+        prices = U._parse_openai_prices(page)
+        baseline = U._parse_openai_prices(PAGE)
+        self.assertEqual(prices["openai/gpt-5.4-mini"]["service_tiers"]["ultrafast"]["in"], 4.5)
+        self.assertEqual(prices["openai/gpt-9.1-terra"]["service_tiers"]["fast"]["out"], 10)
+        for model in baseline:
+            for field in ("in", "out", "cache_read", "cache_write"):
+                self.assertEqual(prices[model][field], baseline[model][field])
+
     def test_changed_or_truncated_page_does_not_create_zero_prices(self):
         for page in ("", "<html>unavailable</html>", PAGE.replace("Standard pricing data", "renamed"),
                      PAGE.replace("Prices per 1M tokens.", "Prices per 1K tokens."),
@@ -65,6 +87,34 @@ class AutoPricingTests(unittest.TestCase):
                 U._parse_openai_prices(page)
         malformed = PAGE.replace("$0.05 | $1.25", "TBD | $1.25", 1)
         self.assertNotIn("openai/gpt-9.1-terra", U._parse_openai_prices(malformed))
+
+    def test_row_labels_supply_the_threshold_when_the_page_note_is_missing(self):
+        # Newer pages drop the note and label rows such as "gpt-5.5 (<272K context length)".
+        note = "Short context: ≤272K input tokens. Long context: >272K input tokens."
+        page = PAGE.replace(note, "").replace("| gpt-6-astra |", "| gpt-6-astra (<272K context length) |")
+        prices = U._parse_openai_prices(page)
+        self.assertEqual(prices["openai/gpt-9.1-terra"]["long_context"]["threshold"], 272000)
+        self.assertEqual(prices, U._parse_openai_prices(PAGE))
+        # Labels that disagree give no single limit for the unlabelled rows.
+        mixed = page.replace("| gpt-6.1-sol |", "| gpt-6.1-sol (<128K context length) |")
+        with self.assertRaises(ValueError):
+            U._parse_openai_prices(mixed)
+
+    def test_a_model_listed_twice_in_one_section_rejects_the_page(self):
+        # A repeated model means the layout changed, for example a Fast table that lost its
+        # heading and now sits inside Standard. Without this, the later row would win silently.
+        mini = "| gpt-5.4-mini | $0.75 | $4.50 | $0.075 |"
+        fast = "| gpt-9.1-terra | $2.00 | $10.00 | $0.10 |"
+        headless_fast = "**Fast**\n\n| Model | Input | Output | Cached input |\n| --- | --- | --- | --- |\n" + fast
+        pages = {
+            "Standard row repeated": PAGE.replace(mini, mini + "\n" + mini),
+            "Fast table without a heading": PAGE.replace(
+                "### Batch pricing data", headless_fast + "\n\n### Batch pricing data"),
+            "Fast row repeated": PAGE.replace(fast, fast + "\n" + fast),
+        }
+        for name, page in pages.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                U._parse_openai_prices(page)
 
     def test_verified_prices_replace_copied_defaults_but_keep_manual_values(self):
         model = "openai/gpt-6.1-terra"

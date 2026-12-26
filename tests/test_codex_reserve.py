@@ -124,6 +124,93 @@ class CodexLunaReserveTests(unittest.TestCase):
                 USAGE, "_SCAN_CACHE_FILE", str(Path(root) / "scan-cache.json")):
             return list(USAGE._iter_codex_cached_events(str(path.resolve())))
 
+    def test_disappearing_session_retains_unflushed_usage_without_writing_every_scan(self):
+        # Each refresh starts a fresh collector. A live append need not rewrite the
+        # full ledger, but it must survive if the next refresh finds no log.
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")), \
+                mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp) / "scan-cache.json")):
+            ts = _ts(datetime.now().astimezone().replace(microsecond=0))
+            path = Path(tmp) / "sessions" / "rollout-test.jsonl"
+            rows = [_session_meta_line(ts, "test"), _turn_context_line(ts, "gpt-5.4"),
+                    _token_count_line(ts, _usage(100, 80, 15, 5), _usage(100, 80, 15, 5))]
+            _write_rollout(path, rows)
+            ledger = Path(USAGE._LEDGER_FILE)
+
+            def refresh(expected):
+                USAGE._LEDGER_CACHE.update(data=None, dirty=False, urgent=False)
+                result, cache = self._scan(tmp, USAGE._load_scan_cache())
+                USAGE._save_scan_cache(cache)
+                USAGE.ledger_flush()
+                usage = result["ranges"]["all"]
+                self.assertEqual((usage["in"], usage["cached"], usage["out"], usage["reason"]), expected)
+                self.assertEqual(USAGE.build_wrapped("all", refresh=False, _cache=cache)["total_tokens"],
+                                 expected[0] + expected[2])
+                return usage
+
+            refresh((100, 80, 15, 5))
+            saved = ledger.read_bytes()
+            latest = (300, 180, 65, 25)
+            rows.append(_token_count_line(ts, _usage(200, 100, 50, 20), _usage(*latest)))
+            _write_rollout(path, rows)
+            observed = refresh(latest)
+            self.assertEqual(ledger.read_bytes(), saved)
+            archive = Path(tmp) / "archive" / path.name
+            archive.parent.mkdir(exist_ok=True)
+            path.rename(archive)
+            refresh(latest)
+            self.assertEqual(ledger.read_bytes(), saved)
+            archive.unlink()
+            retained = refresh(latest)
+            self.assertEqual(retained["sessions"], set())
+            self.assertEqual(retained["models"], observed["models"])
+            self.assertEqual(retained["cost"], observed["cost"])
+            self.assertNotEqual(ledger.read_bytes(), saved)
+            refresh(latest)
+            _write_rollout(path, rows)
+            refresh(latest)
+
+    def test_pending_main_and_reserve_are_not_merged_or_counted_twice(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")):
+            ts = _ts(datetime.now().astimezone().replace(microsecond=0))
+            path = Path(tmp) / "sessions" / "rollout-mixed.jsonl"
+            rows = [_session_meta_line(ts, "two-pools"), _turn_context_line(ts, "gpt-5.4"),
+                    _token_count_line(ts, _usage(100, 50, 10), _usage(100, 50, 10), _main_rl()),
+                    _token_count_line(ts, _usage(200, 40, 20), _usage(300, 90, 30), _reserve_rl())]
+            _, cache = self._scan(tmp)
+            USAGE.ledger_flush()
+            _write_rollout(path, rows)
+            for action in ("scan", "delete", "reload", "restore"):
+                if action == "delete":
+                    path.unlink()
+                if action == "restore":
+                    _write_rollout(path, rows)
+                USAGE._LEDGER_CACHE.update(data=None, dirty=False, urgent=False)
+                result, cache = self._scan(tmp, cache)
+                USAGE.ledger_flush()
+                main = result["ranges"]["all"]
+                reserve = result["reserve_ranges"]["all"]
+                self.assertEqual((main["in"], main["out"]), (100, 10))
+                self.assertEqual((reserve["in"], reserve["out"]), (200, 20))
+                self.assertEqual(USAGE.build_wrapped("all", refresh=False, _cache=cache)["total_tokens"], 330)
+
+    def test_pending_snapshot_does_not_override_an_archive_or_a_larger_saved_source(self):
+        dk = datetime.now().date().isoformat()
+        source = hashlib.sha256(b"same").hexdigest()
+        deleted = {"gone": {"session_id": "same", "days": {dk: {"in": 100, "out": 5}}}}
+        for active, kept in (({"same"}, {}), (set(), {"in": 1000}),
+                             (set(), {"_sources": {source: {"in": 200}}}),
+                             (set(), {"_sources": {"legacy": {"in": 500}}})):
+            with self.subTest(active=active, kept=kept):
+                main, reserve = {}, {}
+                ledger = {"tools": {"codex": {dk: kept}}}
+                with mock.patch.object(USAGE, "_load_ledger", return_value=ledger), \
+                        mock.patch.object(USAGE, "_ledger_mark_dirty") as dirty:
+                    USAGE._codex_recover_pending_day(deleted, dk, active, main, reserve)
+                    self.assertEqual((main, reserve), ({}, {}))
+                    dirty.assert_not_called()
+
     def test_reserve_split_from_main_usage(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._make_files(tmp)
@@ -280,8 +367,8 @@ class CodexLunaReserveTests(unittest.TestCase):
 
         self.assertEqual(len(result["ranges"]["all"]["sessions"]), 1)
         self.assertEqual(len(result["reserve_ranges"]["all"]["sessions"]), 1)
-        main_day = USAGE._codex_accounted_days(cache)[day_key]
-        reserve_day = USAGE._codex_accounted_days(cache, reserve=True)[day_key]
+        main, reserve = USAGE._codex_accounted_day_pools(cache)
+        main_day, reserve_day = main[day_key], reserve[day_key]
         self.assertEqual(main_day["hours"][9], 120)
         self.assertEqual(main_day["hours"][10], 0)
         self.assertEqual(reserve_day["hours"][9], 0)
@@ -374,6 +461,46 @@ class CodexLunaReserveTests(unittest.TestCase):
                     self.assertEqual(snapshot["_accounting_version"], 7)
                     self.assertEqual(snapshot["_ledger_version"], 7)
 
+    def test_period_split_skips_old_sessions_and_retained_days(self):
+        old, start, after = "2025-05-01", "2025-05-02", "2025-05-03"
+        day = {"models": {"openai/gpt-5": {"in": 22}, "gpt-reserve": {"in": 11}}}
+        cache = {"codex": {"session": {"days": {old: day, start: day}}}}
+        kept = {old: {"in": 40}, start: {"in": 40}, after: {"in": 30}}
+        with mock.patch.object(USAGE, "_load_ledger", return_value={
+                "tools": {"codex": kept, "codex_reserve": {old: {"in": 7}}}}):
+            all_pools = USAGE._codex_accounted_day_pools(cache)
+            with mock.patch.object(USAGE, "_codex_split_day", wraps=USAGE._codex_split_day) as split:
+                scoped = USAGE._codex_accounted_day_pools(cache, start)
+                split.assert_called_once_with(day)
+        self.assertEqual(scoped, tuple({k: v for k, v in pool.items() if k >= start}
+                                       for pool in all_pools))
+        self.assertEqual(scoped[0], {start: {"in": 40}, after: {"in": 30}})
+        self.assertEqual(scoped[1][start]["in"], 11)
+
+    def test_pruned_sources_preserve_corrected_hours_and_missing_sessions(self):
+        from copy import deepcopy
+        today = datetime.now().date()
+        cutoff = today - timedelta(days=USAGE._LEDGER_SOURCES_RETAIN_DAYS)
+        days = [(cutoff - timedelta(days=1)).isoformat(), cutoff.isoformat()]
+        first = {"in": 10, "out": 1, "cached": 0, "reason": 0, "hours": [11] + [0] * 23,
+                 "_accounting_version": 7, "_ledger_version": 7}
+        second = dict(first, **{"in": 5, "hours": [0, 6] + [0] * 22})
+        initial = {d: USAGE._ledger_values(first, second) for d in days}
+        moved = dict(first, hours=[0, 11] + [0] * 22)
+        for snapshots in ([first, second], [moved, second], [first]):
+            sources = {str(i): dict.fromkeys(days, row) for i, row in enumerate(snapshots)}
+            outputs = []
+            for fast in (False, True):
+                ledger = {"tools": {"codex": deepcopy(initial)}}
+                with mock.patch.object(USAGE, "_load_ledger", return_value=ledger), \
+                     mock.patch.object(USAGE, "_ledger_mark_dirty"):
+                    merged = USAGE.ledger_reconcile("codex", dict.fromkeys(days, {}), sources,
+                                                    normalized_totals=fast)
+                outputs.append(({d: {k: v for k, v in row.items() if k != "_sources"}
+                                 for d, row in merged.items()}, ledger))
+                self.assertIn("_sources", merged[days[1]])
+            self.assertEqual(*outputs)
+
     def test_reserve_is_in_daily_wrapped_and_separate_models(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._make_files(tmp)
@@ -416,6 +543,25 @@ class CodexLunaReserveTests(unittest.TestCase):
         self.assertEqual(wrapped["top_model"]["tokens"], 150)
         self.assertIn("Luna Reserve", wrapped["top_model"]["name"])
 
+    def test_sync_shares_day_totals_across_all_five_periods(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._make_files(tmp)
+            _, cache = self._scan(tmp)
+            periods = ["all", "1d", "7d", "30d", "365d"]
+            daily = USAGE.build_daily_costs("all", refresh=False, _cache=cache)["daily"]
+            wrapped = {p: USAGE.build_wrapped(p, refresh=False, _cache=cache) for p in periods}
+            with mock.patch.object(USAGE, "_read_scan_view", return_value=cache), \
+                 mock.patch.object(USAGE, "_load_tokei_config", return_value={"device_id": "fixture", "sync_dir": tmp}), \
+                 mock.patch.object(USAGE, "_write_sync_snapshot", return_value=True) as write, \
+                 mock.patch.object(USAGE, "_codex_split_day", wraps=USAGE._codex_split_day) as split, \
+                 mock.patch.object(USAGE, "_project_day_names", wraps=USAGE._project_day_names) as projects:
+                self.assertTrue(USAGE._write_configured_sync_snapshot({}))
+                expected_splits = sum(len(entry["days"]) for entry in cache["codex"].values())
+                self.assertGreater(expected_splits, 0)
+                self.assertEqual(split.call_count, expected_splits)
+                projects.assert_called_once_with(cache)
+                self.assertEqual(write.call_args.args[2]["_dashboard"], {"daily": daily, "wrapped": wrapped})
+
     def test_custom_provider_hides_reserve_quota(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._make_files(tmp)
@@ -438,7 +584,9 @@ class CodexLunaReserveTests(unittest.TestCase):
         self.assertIn("stale: q.stale == true", panel)
         self.assertIn("x.reserveQuota?.stale == true", panel)
         self.assertIn("SubscriptionQuotaPresentation.hasResetSinceReading", panel)
-        self.assertIn("+ reserve.tokens", dashboard)
+        breakdown = (sources / "DashboardTokenBreakdown.swift").read_text()
+        self.assertIn("usage.dashboardTools(key).values.reduce(0) { $0 + $1.total }", dashboard)
+        self.assertIn('if let r = codex.reserveRanges?.get(key) { put("codex_reserve", r.in, r.out, r.cached) }', breakdown)
         self.assertIn("+ (usage.codex.reserveRanges?.get(key).cost ?? 0)", dashboard)
         self.assertIn("Self.sum([r.in, r.cached, r.out, reserve.in, reserve.cached, reserve.out])", menu_bar_tokens)
 

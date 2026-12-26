@@ -115,9 +115,11 @@ class CodeBuddyUsageTests(unittest.TestCase):
         self.assertEqual(len(cache["codebuddy"]), 2)
 
     def test_dashboard_keeps_codebuddy_credits_separate_from_usd_cost(self):
+        timestamp = "2026-09-17T12:00:00+08:00"
+        local_day = datetime.fromisoformat(timestamp).astimezone().date().isoformat()
         record = USAGE._workbuddy_usage_record(
             codebuddy_item(
-                "entry-1", "generation-1", "2026-09-17T12:00:00+08:00",
+                "entry-1", "generation-1", timestamp,
                 100, 20, cached=40, credits=1.25,
             ),
             model_id_first=True,
@@ -137,11 +139,12 @@ class CodeBuddyUsageTests(unittest.TestCase):
         with mock.patch.object(USAGE, "_load_ledger", return_value={"tools": {}}):
             dashboard = USAGE.build_daily_costs("all", refresh=False, _cache=cache)
 
-        row = next(item for item in dashboard["daily"] if item["date"] == "2026-09-17")
+        row = next(item for item in dashboard["daily"] if item["date"] == local_day)
         self.assertEqual(row["codebuddy"], 0)
         self.assertEqual(row["cb_in"], 60)
         self.assertEqual(row["cb_cr"], 40)
         self.assertAlmostEqual(row["cb_credits"], 1.25)
+        self.assertAlmostEqual(row["cny_by_tool"]["codebuddy"], 0.0625)
         model = next(item for item in dashboard["models"] if item["tool"] == "codebuddy")
         self.assertAlmostEqual(model["credits"], 1.25)
 
@@ -188,6 +191,8 @@ class CodeBuddyUsageTests(unittest.TestCase):
         self.assertEqual(len(usage["sessions"]), 1)
 
     def test_ledger_retains_tokens_and_credits_after_root_removal(self):
+        timestamp = "2026-09-17T12:00:00+08:00"
+        local_day = datetime.fromisoformat(timestamp).astimezone().date().isoformat()
         original_ledger = USAGE._LEDGER_CACHE.copy()
         try:
             USAGE._LEDGER_CACHE.update({
@@ -198,7 +203,7 @@ class CodeBuddyUsageTests(unittest.TestCase):
                 path = root / "project" / "session.jsonl"
                 path.parent.mkdir(parents=True)
                 path.write_text(json.dumps(codebuddy_item(
-                    "entry-1", "generation-1", "2026-09-17T12:00:00+08:00",
+                    "entry-1", "generation-1", timestamp,
                     100, 20, cached=40, credits=1.25,
                 )) + "\n", encoding="utf-8")
                 cache = {"v": USAGE._SCAN_CACHE_VERSION}
@@ -213,8 +218,9 @@ class CodeBuddyUsageTests(unittest.TestCase):
             usage = result["ranges"]["all"]
             self.assertEqual(USAGE.token_total(usage), 120)
             self.assertAlmostEqual(usage["credits"], 1.25)
-            row = next(item for item in dashboard["daily"] if item["date"] == "2026-09-17")
+            row = next(item for item in dashboard["daily"] if item["date"] == local_day)
             self.assertAlmostEqual(row["cb_credits"], 1.25)
+            self.assertAlmostEqual(row["cny_by_tool"]["codebuddy"], 0.0625)
             self.assertEqual(cache["codebuddy"], {})
         finally:
             USAGE._LEDGER_CACHE.clear()
