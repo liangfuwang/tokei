@@ -345,6 +345,41 @@ class ClaudeExtraAccountTests(unittest.TestCase):
                 owners["shared"] = [[0, "acc2"]]
                 self.assertEqual(USAGE.scan_claude(bounds, warm)["accounts"]["acc2"]["all"]["in"], 37)
 
+    def test_desktop_usage_follows_unique_account_after_dedup_and_cache_reload(self):
+        from test_claude_desktop import DB, STORE, KEY, conversation, database, stored, write
+        from test_claude_dedup import assistant
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            desktop = home / "Claude"
+            cli = home / ".claude/projects"
+            config = home / ".claude-extra/.claude.json"
+            write(config, {"oauthAccount": {"accountUuid": "private-account"}})
+            write(cli / "p/shared.jsonl", assistant("one", 10, request_id="r"))
+            write(home / ".claude-extra/history.jsonl", {"sessionId": "shared", "timestamp": 1})
+            write(desktop / "local-agent-mode-sessions/private-account/org/session/.claude/projects/p/cowork.jsonl",
+                  assistant("two", 23))
+            db = desktop / "IndexedDB/https_claude.ai_0.indexeddb.leveldb"
+            rows = [dict(assistant("one", 12), session_id="shared"), assistant("three", 7)]
+            database(db, [DB, STORE, (KEY, stored(conversation(rows)))])
+            with mock.patch.multiple(USAGE, HOME=str(home), CLAUDE_DIR=str(cli),
+                                     CLAUDE_DESKTOP_DIRS=[str(desktop)], _SCAN_SHARD_BUCKET_BYTES=1,
+                                     _SCAN_CACHE_FILE=str(home / "cache.json"),
+                                     _LEDGER_CACHE={"data": {"tools": {}}, "dirty": False, "urgent": False}):
+                cache = {"v": USAGE._SCAN_CACHE_VERSION, "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT}
+                def check(expected):
+                    scan = USAGE.scan_claude(USAGE.range_bounds(), cache)
+                    self.assertTrue(scan["desktop_recorded_only"])
+                    self.assertEqual(scan["ranges"]["all"]["in"], 42)
+                    self.assertEqual(scan["accounts"]["extra"]["all"]["in"], expected)
+                check(42)
+                self.assertNotIn("private-account", json.dumps(cache["_claude_desktop_index"]))
+                USAGE._save_scan_cache(cache)
+                cache = USAGE._load_scan_cache(scan_summary=True)
+                with mock.patch.object(USAGE, "_indexeddb_latest", side_effect=AssertionError):
+                    check(42)
+                    write(config, {"oauthAccount": {"accountUuid": "different"}})
+                    check(12)
+
     def test_no_extra_accounts_means_no_split(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".claude").mkdir()

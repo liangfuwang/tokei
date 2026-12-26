@@ -63,6 +63,8 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **Muse 桌面版**（macOS，默认关闭） | 主聊天的输入、输出、平均输出速度、首字延迟和本机历史统计 |
 | **Muse Code** | Token（输入/输出/缓存/推理）、成本、模型、项目 |
 | **Command Code** | Token（输入/输出/缓存）、成本、模型、项目 |
+| **Reasonix** | 有明确输入与输出的本地用量、缓存、推理、调用次数、模型和 API 估价 |
+| **TRAE Code CLI** | CLI 2.0 会话中记录的 Token、缓存、推理、会话、模型和 API 估价 |
 | **GitHub Copilot** | 已核实输出（含推理，Output only）、Premium Requests、会话、模型、项目（本地日志） |
 | **Devin** | Token（输入/输出/缓存）、成本、模型、会话；日/周/消息额度、套餐与账号、超额余额 |
 | **MiniMax Code** | Token（输入/输出/缓存）、成本、模型、会话、项目；可选 Token Plan 5 小时 / 周额度（填入 Key 后联网查询） |
@@ -133,6 +135,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 - 核心 Token、成本和项目统计均在本机完成，不向 Tokei 服务上传这些用量数据。Grok Build 账号与 z.ai 还可读取对应 Provider 返回的账号级 Token/模型摘要
 - 应用活跃统计默认开启，可在「设置 → 隐私与额度 → 应用活跃统计」关闭；升级保留已明确关闭的选择，重新开启于下次启动生效。启用期间，每次应用启动仅尝试上报一次随机安装 ID、Tokei 版本、系统名称和主次版本；服务端记录首次/最近活跃时间及最近一次来源 IP。关闭后停止发送，已发送的数据不会自动删除。安装 ID 独立保存在本机，不进入多设备同步。详情见 [应用活跃统计说明](docs/activity-statistics.md)
 - Codex 重置卡以官方返回的可用张数为准。有卡时检测到额度重置时间明显后移就提前复查，相邻变化会合并。平时有卡每 1 小时、无卡每 6 小时复查
+- Codex 用量来自设备会话与已保存历史，账号累计可另行[按日期对账](CALCULATION.md#codex-账号对账)。默认离线，不会自动查询账号累计
 - Kimi 桌面端只提供本机的会话用量。额度查询使用 Kimi Code CLI 已有的登录态，只读有效的 `access_token`，不代为刷新，也不读取桌面端密钥。可用 `TOKEI_KIMI_LIVE_QUOTA=0` 关闭
 - Grok 实时额度默认关闭，可选择只读本地日志
 - Grok Bot 本地活动直接读取会话快照，快照不含 Token、模型和成本，Tokei 不按文本量估算。官方用量查询默认关闭；用户明确授权后，Tokei 临时解密 Grok Bot 当前登录态，只查询 `sand` 客户端的官方 Token、模型、成本和额度。登录 Token 只在内存中使用
@@ -146,7 +149,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 - 开启多设备同步后，Grok Bot 的官方 Token、模型、费用和额度汇总会进入同步快照；界面采用时间最新的一份账号数据，不会按设备重复相加
 - Grok Bot 额度按实时状态过期；已采集的 Token、模型和费用按日期长期保留，后续成功查询只更新对应日期，不会因授权或网络暂时失效而清空
 - Antigravity 额度只连接已运行客户端的 `127.0.0.1` language server，不会自动启动客户端；CSRF 凭据取自进程环境或 IDE 的 `daemon/ls_*.json`、`daemon/hub_*.json`，端口已失效的旧凭据会被丢弃；接口提供 Gemini 4 Argon 独立周额度时单独展示，与原有 Gemini 共享额度分开
-- 这 5 个 Provider 的额度与账号标签只保存在本机缓存，不写入多设备 Git 同步快照
+- Provider 账号标签只保存在本机。Antigravity 周用量合并默认关闭。开启后，私有 Git 快照还会包含每周轮换的匹配与去重标识、每笔 Token 和预估费用、周额度读数和读数时间，不包含邮箱、凭据、逐笔时间或会话正文。
 - 其他联网操作包括检查/下载更新，以及手动更新模型价格表
 - CodeBuddy 只读取本地 `~/.codebuddy/projects` 会话 JSONL；不读取 auth、local storage、trace、日志或会话正文，也不会发起账户额度请求
 
@@ -183,6 +186,8 @@ ad-hoc 签名。可用 `TOKEI_CODESIGN_IDENTITY=- bash package.sh` 强制 ad-hoc
 Tokei 支持通过私有 Git 仓库在多台机器间同步用量数据。
 
 **Mac 端：** 打开设置 → 多设备同步 → 开启，选择一个 Git 仓库目录。
+
+如需合并 Antigravity 周用量，在使用同一账号的设备上分别开启「合并 Antigravity 周用量」，同步后切到「全部」。本机视图仍显示本机记录。使用脚本同步的设备可在现有配置中加入 `"sync_antigravity_weekly": true`。请仅使用私有仓库。关闭并再次同步可移除最新快照中的匹配数据，旧提交仍会保留。[合并规则与范围](CALCULATION.md)
 
 **远程 Linux 服务器：**
 
@@ -227,8 +232,8 @@ chmod +x ~/.tokei/tokei-sync.sh
 
 | 工具 | 日志路径 |
 |------|----------|
-| Claude Code | `~/.claude/projects/<proj>/<session>.jsonl` |
-| Codex CLI | `~/.codex/sessions/YYYY/MM/DD/*.jsonl` |
+| Claude Code | `~/.claude/projects/`，以及 [Claude Desktop 留存的 Code、Cowork 和聊天计数](CALCULATION.md#claude-desktop) |
+| Codex CLI | `~/.codex/sessions/`、`~/.codex/archived_sessions/` 中的 `rollout-*.jsonl` 与 `.jsonl.zst` |
 | Skydive | `~/Library/Application Support/com.openai.sky.dive/Tasks/*/primary.sqlite3`。按会话时间戳合并重叠时段，历史统计保存在 `~/.tokei/skydive_history.json`，不参与设备同步。独立消耗为估算值。 |
 | Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/gemini-cli/conversations/*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` |
 | Grok Build 账号（原 Cursor） | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` 登录态和官方用量、额度接口（卡片默认关闭） |
@@ -255,6 +260,8 @@ chmod +x ~/.tokei/tokei-sync.sh
 | Muse 桌面版 | 在「设置 → 显示卡片」打开 Muse。首次使用在 Muse 主聊天发送一次 `/usage on`，已开启可跳过。Tokei 从本机缓存自动统计 Token 和速度，历史保存在 `~/.tokei/muse_history.sqlite3`。无需辅助功能权限，关闭卡片即停止采集。 |
 | Muse Code | `${TOKEI_MUSE_DIR:-~/.local/share/muse}/sessions/*/*/*/session.jsonl` |
 | Command Code | `${TOKEI_CMDCODE_DIR:-~/.commandcode}/projects/*/*.jsonl` |
+| Reasonix | macOS 和 Linux 默认 `~/.reasonix/stats/YYYY-MM-DD.jsonl`，Windows 默认 `%APPDATA%/reasonix/stats/` |
+| TRAE Code CLI | `~/.trae/cli/{sessions,archived_sessions}/` 中的 `rollout-*.jsonl`，不含 TRAE IDE 和 SOLO |
 | Qoder Desktop | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` |
 | QoderWork | `~/Library/Application Support/QoderWork/data/agents.db` |
 | Qoder CLI | `~/.qoder/projects/**/*.jsonl` |
@@ -484,7 +491,7 @@ Tokei is a **macOS menu bar app** that tracks usage, cost, and quotas across **2
 
 **Features:** Real-time monitoring (30s refresh, seven menu bar styles, three density modes) · Cost estimation (317 models, OpenRouter pricing) · Dashboard (daily chart, weekly heatmap) · Time ranges (today/week/month/year) · Project-level tracking · Multi-device sync (Git-based, Mac + Linux) · Annual Wrapped · Keep awake · Sit reminder · Privacy-first (local usage logs, explicit quota controls) · [Compare with CodexBar](https://tokei.lanshuagent.com#compare)
 
-**Supported tools:** Claude Code, Codex CLI, Skydive (macOS), Gemini CLI / Antigravity, Grok Build account (formerly Cursor), Zed, Sub2API, z.ai / GLM, Grok Build CLI, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, DevEco Code, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse desktop (macOS, opt-in via `/usage on`), Muse Code, Command Code, QwenWork, Devin, MiniMax Code
+**Supported tools:** Claude Code, Codex CLI, Skydive (macOS), Gemini CLI / Antigravity, Grok Build account (formerly Cursor), Zed, Sub2API, z.ai / GLM, Grok Build CLI, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, DevEco Code, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse desktop (macOS, opt-in via `/usage on`), Muse Code, Command Code, Reasonix, TRAE Code CLI 2.0, QwenWork, Devin, MiniMax Code
 
 Meet [the contributors behind Tokei](https://tokei.lanshuagent.com/contributors/?lang=en).
 

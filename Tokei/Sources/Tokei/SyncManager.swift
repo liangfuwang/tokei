@@ -6,6 +6,7 @@ struct SyncConfig: Codable, Equatable {
     var sync_dir: String
     var auto_sync: Bool?
     var sync_interval: Int?     // minutes
+    var sync_antigravity_weekly: Bool?
 }
 
 struct SyncCommand {
@@ -194,6 +195,11 @@ final class SyncManager {
                 dictionary["sync_interval"] = value
             } else {
                 dictionary.removeValue(forKey: "sync_interval")
+            }
+            if let enabled = normalized.sync_antigravity_weekly {
+                dictionary["sync_antigravity_weekly"] = enabled
+            } else {
+                normalized.sync_antigravity_weekly = dictionary["sync_antigravity_weekly"] as? Bool
             }
             try Self.writeConfigDictionary(dictionary)
             return normalized
@@ -542,6 +548,8 @@ final class SyncManager {
             mergeRanges(&u.kimicode.ranges, peer.usage.kimicode.ranges, pairs)
             mergeRanges(&u.musecode.ranges, peer.usage.musecode.ranges, pairs)
             mergeRanges(&u.cmdcode.ranges, peer.usage.cmdcode.ranges, pairs)
+            mergeRanges(&u.reasonix.ranges, peer.usage.reasonix.ranges, pairs)
+            mergeRanges(&u.trae_cli.ranges, peer.usage.trae_cli.ranges, pairs)
             mergeRanges(&u.copilot.ranges, peer.usage.copilot.ranges, pairs)
             mergeRanges(&u.devin.ranges, peer.usage.devin.ranges, pairs)
             mergeRanges(&u.minimax.ranges, peer.usage.minimax.ranges, pairs)

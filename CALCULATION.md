@@ -8,13 +8,13 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 
 | 工具 | 日志路径 | 格式 |
 |------|---------|------|
-| Claude Code | `~/.claude/*/*.jsonl` | JSONL, `type=assistant` 行含 `message.usage` |
+| Claude Code | `~/.claude/projects/**/*.jsonl`，以及 [Claude Desktop](#claude-desktop) | 有日期和用量计数的助手回复 |
 | Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/*/chats/session-*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` | SQLite (`gen_metadata` 与 `steps.metadata` protobuf) / JSON (`messages[].tokens`) |
 | Grok Build CLI | `${GROK_HOME:-~/.grok}/logs/unified.jsonl`、`sessions/*/*/{summary,signals,usage}.json`、`agent-host*/sessions/*/usage.json` | 逐调用事件、会话指标和逐轮用量 |
 | Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob` | JSON 快照；会话、消息、响应、工具调用、时间 |
 | Qoder Desktop | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` | SQLite, `chat_message.token_info` / `model_info` |
 | QoderWork | `~/Library/Application Support/QoderWork/data/agents.db` | SQLite, `messages.metadata` |
-| Qoder CLI | `~/.qoder/projects/**/*.jsonl` | JSONL, 会话/调用/工具/时长；文本量估算 Token |
+| Qoder CLI | `~/.qoder/projects/**/*.jsonl` | JSONL，按请求读取 Token、Credits 和耗时，文本量估算单列 |
 | Qoder CN | `~/.qoder-cn/projects/**/*.jsonl` | 与 Qoder CLI 同格式同口径，单独成键 `qodercli_cn`；内置路由不落 token 时只记 Credits |
 | Hermes | `~/.hermes/state.db` + `~/.hermes/profiles/*/state.db` | SQLite, `session_model_usage*` 用量表，回退 `sessions` 表 |
 | OpenClaw | `~/.openclaw/state/openclaw.sqlite` + agent SQLite；兼容旧 JSONL | SQLite/JSONL 用量 + SQLite 任务 |
@@ -31,6 +31,8 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 | Muse 桌面版（macOS） | `~/Library/Caches/com.meta.endo/HatchEmbedDurableCache/chat-main-transcript.json` | 主聊天已完成回复中的 `[usage]` 和客户端计时，默认关闭 |
 | Muse Code | `${TOKEI_MUSE_DIR:-~/.local/share/muse}/sessions/*/*/*/session.jsonl` | JSONL, `model_completed` 事件 `usage` + `model` |
 | Command Code | `${TOKEI_CMDCODE_DIR:-~/.commandcode}/projects/*/*.jsonl` | JSONL, assistant message 顶层 `usage` + `costUsd` |
+| Reasonix | `~/.reasonix/stats/YYYY-MM-DD.jsonl` 或 Windows 的 `%APPDATA%/reasonix/stats/` | 本地每日用量记录 |
+| TRAE Code CLI 2.0 | `~/.trae/cli/{sessions,archived_sessions}/` | rollout 文件中的 `event_msg / token_count` |
 | GitHub Copilot | `${TOKEI_COPILOT_DIR:-~/.copilot}/session-state/*/events.jsonl`（兼容 SQLite `assistant_usage_events`） | JSONL, `session.shutdown` 的 `modelMetrics` + `totalPremiumRequests` |
 | Kimi Code(额度) | `${KIMI_CODE_HOME:-~/.kimi-code}/credentials/kimi-code.json` → `api.kimi.com/coding/v1/usages` | 本机登录态只读查询，见 §5 |
 | ZCode | `~/.zcode/cli/db/db.sqlite` | SQLite, `model_usage` Token 明细 |
@@ -59,6 +61,23 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 - 缓存读 = `cache_read_input_tokens`
 - 缓存写 = `cache_creation_input_tokens`
 
+#### Claude Desktop
+
+桌面端与 Claude Code 共用一张卡片。macOS 使用 `~/Library/Application Support/Claude`，
+Windows 使用 Roaming 或 Local 下的 Claude 目录，Linux 使用 XDG 配置目录下的 Claude。
+只读以下来源，使用已记录的 Token 计数，不启动 Claude，不请求网络或登录凭据。
+
+- `local-agent-mode-sessions` 和 `claude-code-sessions` 中 `.claude/projects` 与
+  `.claude/transcripts` 下的 JSONL 会话和子代理记录。跳过 `audit.jsonl`。
+- `IndexedDB/https_claude.ai_0.indexeddb.leveldb` 中 `claude-conversation-store`
+  的 `trees`。只解析当前有效的数据文件，按序列号处理覆盖和删除，缓存中不保存正文、
+  会话标题、账号或组织字段。
+
+仅合并有日期、稳定标识、模型和用量字段的助手回复。重复的流式片段取完整计数，
+不叠加 `result.modelUsage` 累计快照。没有计数的聊天、没有日期的记录和无法解析的缓存
+不进入统计。不会根据文本长度、文件修改时间或额度百分比推算历史。桌面端数据可能不完整。
+已进入本机账本的历史仍会保留，清空本机源文件不会把这部分用量清零。
+
 **Codex** — `input_tokens` 已包含缓存,`output_tokens` 已包含推理:
 - 输入 = `input_tokens - cached_input_tokens`
 - 输出 = `output_tokens`（含 `reasoning_output_tokens`）
@@ -74,6 +93,33 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 当日用量变化时，Tokei 通常间隔 10 分钟写一次完整账本。如果 Codex 会话在两次写入之间
 被清理，采集器会用上次已扫描、已去重的会话统计补记遗漏，主额度和 Reserve 分开保留。
 同一会话移到归档后仍以现存记录为准。未扫描过的调用无法从已删除的日志中恢复。
+
+#### Codex 账号对账
+
+用量卡片的「本机会话」统计所选日期内本机采到的会话和保留历史。「多设备会话」
+表示有同步设备为这段时间贡献了 Token。5 小时、周和月的百分比来自额度读数，
+不能用来反推 Token 数。Codex 个人资料中的累计值按当前账号统计，范围可能不同。
+
+在仓库根目录可按需运行独立的只读脚本。第一条仅读取本机账本和上次卡片快照。
+第二条需 macOS、Python 3.11+ 和已登录的 ChatGPT 内置 Codex。第三条适合已有
+[Codex 官方账号用量响应](https://learn.chatgpt.com/docs/app-server#7-token-usage-chatgpt)的用户，
+支持完整的 JSON 响应或其中的 `result` 对象，文件名也可用 `-` 从标准输入读取。
+
+```sh
+python3 scripts/codex_usage_audit.py
+python3 scripts/codex_usage_audit.py --account
+python3 scripts/codex_usage_audit.py --account-json usage.json --json
+```
+
+只有手动指定 `--account` 才会校验并启动 ChatGPT 内置的签名 CLI，通过标准输入输出
+请求一次 `account/usage/read`。脚本不读取登录令牌、不创建会话、不在后台轮询，
+也不会把账号读数写入 Tokei 账本或同步仓库。使用自定义服务、钥匙串凭据配置等环境时
+请用离线方式。逐日数字会反映个人使用习惯，请勿公开完整输出或原始账号响应。
+
+对账按本机普通用量加 Reserve 计算，不含同步设备。若本机卡片与账本的历史部分相符，
+采用较新的当日用量。加 `--json` 可查看每日差额（账号减本机），单边缺失为 `null`。
+账号日统计的边界可能与本机时区不同。首个有差异的共同日期仅供查找线索，
+无法据此确定首次漏计时间。缺失的历史不会自动分摊或补写到某一天。
 
 Codex 的子代理和分叉 rollout 可能重放父任务历史。Tokei 使用 `session_meta.id`
 识别当前会话,再从 `forked_from_id` 或
@@ -121,7 +167,12 @@ token 快照误删。
 - 推理 = `usage.reasoning`(如果存在)
 - 成本 = `usage.cost.total`(优先使用)
 - `pi_session_dirs` 中的额外目录和 Pi / oh-my-pi 默认目录一起扫描。重叠路径只读取一次。会话 ID 相同且文件内容完全相同或一份是另一份的完整前缀时，只统计较长的一份。内容不同的分片保留各自的用量。
-- Qoder CLI 和 Qoder CN 的额外目录分别使用 `qodercli_session_dirs` 和 `qodercli_cn_session_dirs`。各版本和原有目录共用各自的请求索引，重复的请求 ID 只计一次。
+
+**Qoder CLI 与 Qoder CN**
+
+- 优先按用量记录、回复里明确写出的模型归类。回复只写 Auto 或没有型号时，采用当时的 `runtime-config.model`。这个值代表用户所选的路由，未必能识别后端实际模型。仅记录 Auto 的请求仍归为 Auto。
+- 流式回复补齐请求 ID、模型或 Credits 时合并原请求。Token 取最完整的一份，Credits 取最大读数。
+- 两个版本的额外目录分别使用 `qodercli_session_dirs` 和 `qodercli_cn_session_dirs`。各版本和原有目录共用各自的请求索引，重复的请求 ID 只计一次。
 
 **DeepSeek Harness** — 底层字段互斥保存，卡片主口径与 Harness 自身一致:
 - 输入 = `inputTokens + cacheReadTokens + cacheWriteTokens`
@@ -180,6 +231,13 @@ TTFT 取这些样本中有效的 `llmFirstTokenLatencyMs` 中位数。首字等�
 只读取 `model_completed` 用量事件，按 `source_run_record_id` 去重；`goal_usage_attribution`
 是归因账本，不重复计入。项目取自 `runtime.session.metadata` 的 `workspace_root`，
 时刻取自记录的 `recorded_at`（微秒）。
+
+**Reasonix 和 TRAE Code CLI**
+
+- 两者按事件的带时区时间归到本地日期。输入拆为未命中、缓存读和缓存写，输出拆为普通输出和推理，每个 Token 只加一次。仅统计有相符计数的记录，不按文本长度估算。未提供耗时的记录不显示速率。
+- Reasonix 依次使用 `REASONIX_STATE_HOME`、`REASONIX_HOME` 或平台默认目录下的 `stats/`。[字段定义](https://github.com/esengine/DeepSeek-Reasonix/blob/cd20bb50be3b1eac5fad0648373a158c35767ae4/internal/state/stats/record.go)中，缓存写入属于未命中输入，计费倍率不会增加 Token。排除回合标记、仅记失败次数的行、标明估算的行和分项无法核对的行。调用次数仅涵盖有用量的行，旧格式每行按一次调用。统计文件没有会话 ID，因此不显示会话数。
+- TRAE Code CLI 2.0 只计 [rollout 示例](https://github.com/Javis603/token-monitor/issues/347) 中的 `last_token_usage`。累计数仅用于识别同一会话的重复更新。缺少单次计数时不把会话累计量算到当天。归档和活动目录的同一会话只保留一份。不读取桌面端数据库或登录凭据。
+- 费用按 Tokei 的公开 API 价格估算，无法据此推算订阅账单或 TRAE 点数。仅保留日汇总、小时分布、模型和去重所需的标识，原文件清理后由本地账本保留历史用量。
 
 **Command Code** — 各 token 字段是独立桶:
 - 输入 = `usage.inputTokens`
@@ -728,10 +786,13 @@ session_total = input + output + cache_read + cache_write
 - 当前周优先匹配 Antigravity 返回的重置时刻。同一个有消耗的窗口在一次短暂的零用量读数前后都被观测到时，历史统计仍把这段用量计入同一周。
 - 临时刷新失败时，同一窗口最近一小时的缓存可以带「上次读到」时间展示额度条。有效的新读数到达后恢复容量估算。
 - 周期统计、预测和额度轨迹与现有周额度口径保持一致，仅记录 Gemini、Claude/GPT 的周额度；官方单列 Argon 周额度时，Argon 用量从共享 Gemini 池中分离。
-- 周期 Token 与 API 成本仅统计本机 Antigravity conversation DB 的生成事件，排除 Gemini CLI JSON/JSONL。优先使用 `ModelUsageStats` 中的消息或响应标识（字段 7、11、12）摘要对生成、压缩、重试和分叉会话去重。缺失标识时按会话与事件位置去重，以秒级时间戳精确截取 `[周期开始, min(周期结束, 当前秒 + 1))`。
+- 每台设备的周期 Token 与 API 成本只统计该设备上 Antigravity conversation DB 的生成事件，排除 Gemini CLI JSON/JSONL。优先使用 `ModelUsageStats` 中的消息或响应标识（字段 7、11、12）摘要对生成、压缩、重试和分叉会话去重。缺失标识时按会话与事件位置去重，以秒级时间戳精确截取 `[周期开始, min(周期结束, 当前秒 + 1))`。
 - 输入计数已含缓存读取，Token 总数为 `input + output + thoughts`，缓存不再重复相加。费用沿用各事件模型的当前价格。
 - `antigravity_quota_usage.json` 仅保留事件身份哈希、时间、模型与 Token 元数据，独立于合并 Gemini 账本，避免重复计入全局统计；源数据清理后仍可重算最近约一年的周期，价格更新也可重新计价。合并 Gemini 账本中 Antigravity DB 也使用同一份去重后的事件快照，避免分叉会话重复复制父库历史时被多次累加。
 - 升级时按旧会话和事件标识核对仍可读取的原始记录，只有能对应到同一响应 ID 的记录才会合并。已清理的会话缺少响应 ID 时，即使同一秒内的模型和 Token 数相同也保留，原库恢复后再核对。历史汇总已无来源明细的日期不会强制调低。
+- 在参与同步的设备分别开启「合并 Antigravity 周用量」（配置项 `sync_antigravity_weekly`，默认关闭），完成同步后，Mac 的「全部」可按同一账号、额度池和周起止时间合并当前及历史周期。「本机」始终保留本机原始数。两台设备分别记录 2 亿、6 亿 Token 且无重复，最新账号已用 20% 时，合计 8 亿，估算用满约 40 亿。
+- 仅在明确同步时写入按账号、池、周期派生的匹配和去重标识、每笔 Token 和估算费用、周额度读数及读数时间。不同周标识不同。请使用私有仓库，标识不能保证匿名。关闭后下一次同步移除该设备快照中的扩展字段，Git 旧提交不变。
+- 重复响应由设备名排序后第一台计入合计。快照中的额度百分比取最新有效读数，历史周取最高已用百分比。跨账号、重置边界不同、疑似提前回满或同一响应的 Token 和费用不一致时不强行合并。已匹配多台但还有设备缺失时标明部分覆盖并暂停合并预测。超过 125 分钟的快照不参与当前周汇总。每台最多同步 5 万笔，超出预算的周期整体跳过。
 - 「额度用满时本机约」按 `本机已记录 Token / 账号已用额度百分比 × 100` 折算，API 成本同理。假设本机在当期的消耗占比和模型组合保持稳定。跨设备无法核验同一账号时，即使选择「全部」也仅预测本机的贡献，其他设备的消耗不计入这项预测。
 - Antigravity 有非零有效额度读数和已记录用量就直接估算，不设 3% 起算门槛；读数过期、用量为零或结果超出数值范围时不显示估算。无法归属的非零用量仅使已记录用量标注为近似，不关闭整个额度池的预测；零 Token 记录不影响完整性。不同周额度池的百分比互不合并。
 
@@ -739,7 +800,7 @@ session_total = input + output + cache_read + cache_write
 
 - 显示内容可选额度百分比或 Token，用量来源独立保存，默认 Claude、Codex；已有额度设置保持原值。今日与卡片使用同一设备范围和计数规则，Codex 包含单列的重置卡用量，`reason` 已包含在输出中，不再相加。
 - 本周期沿用额度轨迹的当前周期，以实际重置时间匹配（容差 120 秒），不能用自然周汇总代替。Claude、Codex 使用周周期，Grok 使用账号的周/月周期。本机模式只取周期设备明细中的本机部分，全部设备模式取周期合计；未知设备归属不冒充本机用量。
-- Gemini / Antigravity 的今日用量沿用合并卡片；本周期只合计本机 Antigravity 各个当前周额度池，不含 5 小时窗口及 Gemini CLI。缺少任何已知周额度池的周期记录时显示「—」，不把部分合计作为完整用量。
+- Gemini / Antigravity 的今日用量沿用合并卡片；本周期只合计所选范围内 Antigravity 各个当前周额度池，不含 5 小时窗口及 Gemini CLI。缺少任何已知周额度池的周期记录时显示「—」，不把部分合计作为完整用量。
 - 缺失、过期或不匹配的周期显示「—」，已确认的零用量显示 `0`，近似周期保留 `≈` 标记。Mac 双用量按来源顺序取前两项，单用量取最大的工具，悬停显示精确数值；Windows 在托盘悬停提示中显示，过长时使用紧凑数值以适应系统长度限制。
 
 ## 8. 年度小票（Wrapped）

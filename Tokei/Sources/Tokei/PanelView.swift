@@ -188,6 +188,8 @@ struct PanelView: View {
     @State private var kimiCodeModelsOpen = false
     @State private var museCodeModelsOpen = false
     @State private var cmdCodeModelsOpen = false
+    @State private var reasonixModelsOpen = false
+    @State private var traeCLIModelsOpen = false
     @State private var devinModelsOpen = false
     @State private var miniMaxModelsOpen = false
     @State private var openClawModelsOpen = false
@@ -283,6 +285,8 @@ struct PanelView: View {
     @State private var museConfigError = false
     @AppStorage("showMuseCode") private var showMuseCode = true
     @AppStorage("showCmdCode") private var showCmdCode = true
+    @AppStorage("showReasonix") private var showReasonix = true
+    @AppStorage("showTraeCLI") private var showTraeCLI = true
     @AppStorage("showCopilot") private var showCopilot = true
     @AppStorage("showDevin") private var showDevin = true
     @AppStorage("showMiniMax") private var showMiniMax = true
@@ -335,7 +339,8 @@ struct PanelView: View {
             codebuddy: showCodeBuddy,
             deepseekHarness: showDeepSeekHarness,
             opencode: showOpenCode, qwencode: showQwenCode, kimicode: showKimiCode,
-            muse: showMuse, musecode: showMuseCode, cmdcode: showCmdCode, copilot: showCopilot,
+            muse: showMuse, musecode: showMuseCode, cmdcode: showCmdCode,
+            reasonix: showReasonix, traeCLI: showTraeCLI, copilot: showCopilot,
             devin: showDevin, minimax: showMiniMax
         )
     }
@@ -348,7 +353,8 @@ struct PanelView: View {
          showOpenClaw, showPi, showWorkBuddy, showWorkBuddyAI, showDeepSeekHarness,
          showCodeBuddy,
          showOpenCode, showQwenCode,
-         showQwenWork, showKimiCode, showMuse, showMuseCode, showCmdCode, showCopilot, showPrimeAgent, showDevin,
+         showQwenWork, showKimiCode, showMuse, showMuseCode, showCmdCode, showReasonix, showTraeCLI,
+         showCopilot, showPrimeAgent, showDevin,
          showMiniMax].filter { $0 }.count
     }
     private var hasMultipleDevices: Bool { store.syncEnabled && !store.peers.isEmpty }
@@ -518,7 +524,9 @@ struct PanelView: View {
                 DateRangeUsageView(labels: ledgerLabels(for: usage), updated: store.lastUpdated) { customDates = false }
             } else if mode == .quotaHistory {
                 QuotaHistoryView(history: store.quotaHistory, onLoad: store.loadQuotaDetail,
-                                 measuring: measuring, antigravity: store.usage?.antigravity)
+                                 measuring: measuring, antigravity: store.usage?.antigravity,
+                                 mergeAntigravityWeeks: store.syncEnabled && store.showAllDevices &&
+                                     store.syncManager.config?.sync_antigravity_weekly == true)
             } else if mode == .dashboard {
                 DashboardView(store: store, measuring: measuring, onOpenStory: openWrappedStory)
             } else if mode == .projects {
@@ -783,12 +791,13 @@ struct PanelView: View {
         let zaiUsage = u.zai.usage?.ranges.get(sel) ?? TokenUsageRange()
         let qcr = u.qwencode.ranges.get(sel), kcr = u.kimicode.ranges.get(sel)
         let mcr = u.musecode.ranges.get(sel), ccr = u.cmdcode.ranges.get(sel)
+        let rx = u.reasonix.ranges.get(sel), trae = u.trae_cli.ranges.get(sel)
         let cpr = u.copilot.ranges.get(sel)
         let dvr = u.devin.ranges.get(sel), mmr = u.minimax.ranges.get(sel)
         let items: [ToolCardItem] = [
             ToolCardItem(id: "claude", name: ClaudeAccountDisplayNames.title(for: "claude", in: claudeAccountDisplayNames),
                          visible: showClaude && !ClaudeAccountDisplayNames.isHidden("claude", in: claudeAccountHiddenCards),
-                         active: cr.sessions > 0 || claudeMain.q5 != nil ||
+                         active: cr.hasUsage || claudeMain.q5 != nil ||
                              claudeMain.q7 != nil || claudeMain.qf != nil,
                          tint: Theme.claude,
                          content: AnyView(claudeBlock(claudeMain, cr, title: ClaudeAccountDisplayNames.title(for: "claude", in: claudeAccountDisplayNames), showCycleSpend: u.claude.accountNames.isEmpty))),
@@ -806,6 +815,7 @@ struct PanelView: View {
                          content: AnyView(geminiBlock(geminiRange, profiles: u.gemini.profiles ?? [], quota: u.antigravity))),
             ToolCardItem(id: "cursor", name: L("Grok Build 账号"), visible: showCursor,
                          active: cursorUsage.totalTokens > 0 || cursorUsage.requests > 0 ||
+                             u.cursor.status == "protected_login" ||
                              (u.cursor.available && (!u.cursor.windows.isEmpty || !u.cursor.details.isEmpty)),
                          tint: Theme.cursor,
                          presentation: cursorUsage.totalTokens > 0 || cursorUsage.requests > 0 ? .standard : .compactStatus,
@@ -813,7 +823,9 @@ struct PanelView: View {
                             L("Grok Build 账号"), quota: u.cursor, usage: cursorUsage,
                             modelsOpen: $cursorModelsOpen, tint: Theme.cursor,
                             toolID: "cursor",
-                            setupHint: L("请先登录 Grok Build 桌面端（原 Cursor）。")))),
+                            setupHint: u.cursor.status == "protected_login"
+                                ? L("桌面端登录信息已加密，暂时无法读取账号额度和用量。无需重新登录。")
+                                : L("请先登录 Grok Build 桌面端（原 Cursor）。")))),
             ToolCardItem(id: "zed", name: "Zed", visible: showZed, active: showZed,
                          tint: Theme.zed, presentation: .compactStatus,
                          content: AnyView(providerQuotaBlock(
@@ -943,6 +955,14 @@ struct PanelView: View {
                          tint: Theme.musecode, content: AnyView(tokenUsageBlock(title: "Muse Code", mcr, tint: Theme.musecode, modelsOpen: $museCodeModelsOpen, reasonIncludedInOutput: true, toolID: "musecode"))),
             ToolCardItem(id: "cmdcode", name: "Command Code", visible: showCmdCode, active: ccr.sessions > 0,
                          tint: Theme.cmdcode, content: AnyView(tokenUsageBlock(title: "Command Code", ccr, tint: Theme.cmdcode, modelsOpen: $cmdCodeModelsOpen, toolID: "cmdcode"))),
+            ToolCardItem(id: "reasonix", name: "Reasonix", visible: showReasonix, active: rx.hasComponents,
+                         tint: Theme.reasonix, content: AnyView(tokenUsageBlock(
+                            title: "Reasonix", rx, tint: Theme.reasonix, modelsOpen: $reasonixModelsOpen,
+                            showsRequests: true, toolID: "reasonix"))),
+            ToolCardItem(id: "trae_cli", name: "TRAE Code CLI", visible: showTraeCLI, active: trae.hasComponents,
+                         tint: Theme.traeCLI, content: AnyView(tokenUsageBlock(
+                            title: "TRAE Code CLI", trae, tint: Theme.traeCLI, modelsOpen: $traeCLIModelsOpen,
+                            toolID: "trae_cli"))),
             ToolCardItem(id: "copilot", name: "GitHub Copilot", visible: showCopilot,
                          active: cpr.sessions > 0 || cpr.credits > 0,
                          tint: Theme.copilot,
@@ -1008,7 +1028,7 @@ struct PanelView: View {
         ])
         VStack(alignment: .leading, spacing: 11) {
             cardHead(title, tint: Theme.claude, sessions: r.sessions, toolID: toolID, fitTitle: true)
-            if r.sessions > 0 {
+            if r.hasUsage {
                 CostHeadline(value: Fmt.human(r.in + r.out + r.cr + r.cw), caption: L("%@ 总量", sel.label), tint: Theme.claude)
                 metricGrid([
                     .init("dollarsign.circle", L("≈成本"), String(format: "$%.2f", r.cost)),
@@ -1037,6 +1057,12 @@ struct PanelView: View {
                 })
             }
 
+            if c.desktop_recorded_only == true {
+                Text(L("Claude Desktop 仅统计本机留有日期和 Token 计数的回复。"))
+                    .font(.system(size: Theme.fontSize(9.5)))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if quotaState != .unavailable {
                 thinDivider
                 if let q5 = c.q5 {
@@ -1056,7 +1082,7 @@ struct PanelView: View {
                              tint: .orange, stale: c.qf_stale == true, dimWhenStale: false)
                 }
                 claudeQuotaStatus(c)
-            } else if r.sessions > 0 {
+            } else if r.hasUsage {
                 thinDivider
                 quotaStateNotice(
                     title: L("暂未获取到额度数据"),
@@ -1078,7 +1104,12 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 11) {
             cardHead("Codex", tint: Theme.codex, sessions: r.sessions, toolID: "codex")
             if r.hasUsage {
-                CostHeadline(value: Fmt.human(r.in + r.cached + r.out), caption: L("%@ 总量", sel.label), tint: Theme.codex)
+                let combined = store.syncEnabled && store.showAllDevices
+                    && r.tokens > (store.localUsage?.codex.ranges.get(sel).tokens ?? r.tokens)
+                CostHeadline(value: Fmt.human(r.tokens),
+                             caption: combined ? L("%@ 总量 · 多设备会话", sel.label) : L("%@ 总量 · 本机会话", sel.label),
+                             tint: Theme.codex)
+                    .help(L("按所选日期汇总设备上的会话和已保存历史，可能与 Codex 账号累计不同。"))
                 metricGrid([.init("dollarsign.circle", L("≈成本"), String(format: "$%.2f", r.cost))],
                     hit: r.hit, extra: {
                     var items: [Metric] = [
@@ -3006,23 +3037,25 @@ struct PanelView: View {
 
     func tokenUsageBlock(title: String, _ r: TokenUsageRange, tint: Color,
                          modelsOpen: Binding<Bool>, inclusiveIO: Bool = false,
-                         showsCost: Bool = true, showsCredits: Bool = false,
+                         showsCost: Bool = true, showsCredits: Bool = false, showsRequests: Bool = false,
                          reasonIncludedInOutput: Bool = false,
                          toolID: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 11) {
             cardHead(title, tint: tint, sessions: r.sessions, toolID: toolID)
-            if r.sessions > 0 {
+            if r.sessions > 0 || (showsRequests && r.hasComponents) {
                 let total = r.in + r.out + r.cr + r.cw + (reasonIncludedInOutput ? 0 : r.reason)
                 CostHeadline(value: Fmt.human(total), caption: L("%@ 总量", sel.label), tint: tint)
                 let creditMetrics: [Metric] = showsCredits && r.credits > 0
                     ? [.init("circle.hexagongrid.fill", "Credits", Fmt.credits(r.credits))]
                     : []
+                let requestMetrics: [Metric] = showsRequests && r.requests > 0
+                    ? [.init("waveform", L("调用"), Fmt.human(r.requests))] : []
                 let recordedOnly = toolID == "deveco"
                 let costMetrics: [Metric] = !showsCost ? [] : [recordedOnly
                     ? .init("dollarsign.circle", L("已记录费用"), r.hasRecordedCost ? nativeMoney(r.cost, r.cost_cny) : "—")
                     : .init("dollarsign.circle", L("≈成本"), estimatedCostLabel(r))]
                 metricGrid(costMetrics,
-                    hit: r.hit, extra: creditMetrics + tokenUsageMetrics(r, inclusiveIO: inclusiveIO)
+                    hit: r.hit, extra: creditMetrics + requestMetrics + tokenUsageMetrics(r, inclusiveIO: inclusiveIO)
                         + perfMetrics(r.perf), tint: tint)
                 if showsCost && !recordedOnly { unpricedModelsNote(r.models) }
                 if !r.models.isEmpty {
@@ -3885,6 +3918,7 @@ struct PanelView: View {
     @AppStorage("deviceName") private var deviceName = ""
     @State private var configuredDeviceID: String?
     @AppStorage("autoSync") private var autoSync = false
+    @State private var syncAntigravityWeeks = false
     @AppStorage("syncInterval") private var syncInterval = SyncManager.defaultSyncInterval
     @AppStorage("sitReminderOn") private var sitReminderOn = false
     @AppStorage("sitReminderInterval") private var sitReminderInterval = 90
@@ -3970,6 +4004,7 @@ struct PanelView: View {
             if UserDefaults.standard.object(forKey: "syncEnabled") == nil { store.syncEnabled = true }
         }
         if let auto = cfg.auto_sync, autoSync != auto { autoSync = auto }
+        syncAntigravityWeeks = cfg.sync_antigravity_weekly == true
         let interval = SyncManager.normalizedSyncInterval(cfg.sync_interval)
         if syncInterval != interval { syncInterval = interval }
         if store.syncEnabled && autoSync { store.startAutoSync(minutes: syncInterval) }
@@ -4128,7 +4163,7 @@ struct PanelView: View {
                     .foregroundStyle(Theme.tTertiary)
                     .fixedSize(horizontal: false, vertical: true)
                 if menuBarTokenAntigravity {
-                    Text(L("Gemini / Antigravity 的今日用量包含 Gemini CLI；本周期为 Antigravity 各周额度池的本机用量合计。"))
+                    Text(L("今日用量包含 Gemini CLI。本周期只统计 Antigravity 周额度池，按所选设备范围显示。"))
                         .font(.system(size: Theme.fontSize(8.5)))
                         .foregroundStyle(Theme.tTertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -4370,6 +4405,8 @@ struct PanelView: View {
                 settingsRow("Kimi Code", tint: Theme.kimicode, isOn: $showKimiCode)
                 settingsRow("Muse Code", tint: Theme.musecode, isOn: $showMuseCode)
                 settingsRow("Command Code", tint: Theme.cmdcode, isOn: $showCmdCode)
+                settingsRow("Reasonix", tint: Theme.reasonix, isOn: $showReasonix)
+                settingsRow("TRAE Code CLI", tint: Theme.traeCLI, isOn: $showTraeCLI)
                 settingsRow("GitHub Copilot", tint: Theme.copilot, isOn: $showCopilot)
                 settingsRow("Devin", tint: Theme.devin, isOn: $showDevin)
                 settingsRow("MiniMax Code", tint: Theme.minimax, isOn: $showMiniMax)
@@ -5098,7 +5135,7 @@ struct PanelView: View {
                         }
                     } else {
                         autoSync = false
-                        if configuredDeviceID != nil { saveSync() }
+                        if configuredDeviceID != nil, saveSync(shareWeeks: false) { syncAntigravityWeeks = false }
                         store.stopAutoSync()
                         store.applyDisplayMode()
                     }
@@ -5178,6 +5215,20 @@ struct PanelView: View {
                         }
                     }
                 }
+
+                settingsToggleRow(L("合并 Antigravity 周用量"), isOn: Binding(
+                    get: { syncAntigravityWeeks },
+                    set: { enabled in
+                        if saveSync(shareWeeks: enabled) {
+                            syncAntigravityWeeks = enabled
+                            store.loadQuotaDetail()
+                        }
+                    }))
+                    .disabled(store.syncing || syncDir.isEmpty)
+                Text(L("请在同一账号的设备上分别开启。同步时将按周生成的去重标识、每笔 Token、估算费用和额度读数写入私有仓库。仅在「全部」合并。"))
+                    .font(.system(size: Theme.fontSize(9)))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 if !store.syncStatus.isEmpty {
                     HStack(spacing: 4) {
@@ -5581,7 +5632,7 @@ struct PanelView: View {
     }
 
     @discardableResult
-    func saveSync() -> Bool {
+    func saveSync(shareWeeks: Bool? = nil) -> Bool {
         let priorLockedID = configuredDeviceID
         let persistedID = SyncManager.loadConfig().flatMap {
             Self.validSyncDeviceID($0.device_id)
@@ -5602,7 +5653,8 @@ struct PanelView: View {
         let interval = SyncManager.normalizedSyncInterval(syncInterval)
         syncInterval = interval
         let cfg = SyncConfig(device_id: effectiveDeviceID, sync_dir: syncDir,
-                             auto_sync: autoSync, sync_interval: interval)
+                             auto_sync: autoSync, sync_interval: interval,
+                             sync_antigravity_weekly: shareWeeks)
         if store.syncManager.saveConfig(cfg) {
             configuredDeviceID = effectiveDeviceID
             deviceName = effectiveDeviceID
@@ -5701,7 +5753,7 @@ struct PanelView: View {
                          "zcode", "mimocode", "deveco", "openclaw", "pi", "workbuddy", "workbuddy_ai",
                          "codebuddy",
                          "deepseek_harness",
-                         "opencode", "qwencode", "qwenwork", "kimicode", "muse", "musecode", "cmdcode", "copilot", "prime_agent",
+                         "opencode", "qwencode", "qwenwork", "kimicode", "muse", "musecode", "cmdcode", "reasonix", "trae_cli", "copilot", "prime_agent",
                          "devin", "minimax"]
                 .filter { json[$0] != nil }
                 .joined(separator: ",")

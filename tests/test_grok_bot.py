@@ -643,6 +643,31 @@ class GrokBotIncrementalEventsTests(unittest.TestCase):
         self.assertEqual(USAGE._normalize_cursor_usage_events([rows[0]])["ranges"]["today"]["models"][0]["name"],
                          "未知", "Cursor has a separate display policy")
 
+    def test_second_based_event_survives_archiving_alongside_old_milliseconds(self):
+        previous = self.event(self.today, 90, 8)
+        self.merge(self.payload(self.today, [previous]))
+        new = dict(self.event(self.today, 30, 9), model=" — ", clientType="sand",
+                   timestamp=str(self.ms(self.today, 9) // 1000), usageEventId="new")
+        for _ in range(2):
+            quota = USAGE._grok_bot_provider_data(self.merge(self.payload(self.today, [previous, new])))
+            self.assertEqual(quota["usage_fetch"]["accepted_events"], 2)
+            self.assertEqual(quota["usage_fetch"]["status"], "complete")
+            day = quota["usage"]["ranges"]["today"]
+            self.assertEqual((day["requests"], day["tokens"]), (2, 120))
+            self.assertTrue(any(m["name"] == "模型未提供" and m["tokens"] == 30 for m in day["models"]))
+        archive = USAGE._grok_bot_provider_data(self.merge(self.payload(self.today, [new, dict(new, model="-")])))
+        self.assertEqual(archive["usage_fetch"]["status"], "partial")
+        self.assertEqual(archive["usage"]["ranges"]["today"]["tokens"], 120)
+
+    def test_non_bot_rows_cannot_make_an_incomplete_reply_authoritative(self):
+        previous = self.event(self.today, 90, 8)
+        self.merge(self.payload(self.today, [previous]))
+        foreign = dict(self.event(self.today, 800, 9), clientType="cursor")
+        reply = self.merge(self.payload(self.today, [foreign]))
+        self.assertEqual(reply["usageFetch"]["accepted_events"], 0)
+        self.assertEqual(reply["usageFetch"]["status"], "partial")
+        self.assertEqual(reply["usageEventsDisplay"], [previous])
+
     def test_fresh_quota_distinguishes_complete_empty_from_missing_detail(self):
         for reported, expected in ((0, "complete"), (287, "partial")):
             with self.subTest(reported=reported):
@@ -676,10 +701,18 @@ class GrokBotIncrementalEventsTests(unittest.TestCase):
         with mock.patch.object(USAGE, "_IS_WINDOWS", False), \
                 mock.patch.object(USAGE, "_grok_bot_helper_path", return_value="/fixture/helper"), \
                 mock.patch.object(USAGE, "_grok_bot_authorization_generation", return_value=1), \
+                mock.patch.object(USAGE, "_grok_bot_helper_running", return_value=True) as running, \
                 mock.patch.object(USAGE.subprocess, "Popen", return_value=mock.Mock(pid=123)) as launch:
             self.assertEqual(USAGE._grok_bot_helper_start("fixture"), (True, True))
             self.assertEqual(launch.call_args.args[0][-2], str(expected))
+            # The accounts share a result path. Simulate the first helper's
+            # lifetime without probing an unrelated PID on the test host.
+            self.assertEqual(USAGE._grok_bot_helper_start("other-account"), (True, False))
+            launch.assert_called_once()
+            self.assertEqual(json.loads(state.read_text())["marker"], "fixture")
+            running.return_value = False
             self.assertEqual(USAGE._grok_bot_helper_start("other-account"), (True, True))
+            self.assertEqual(launch.call_count, 2)
             self.assertEqual(launch.call_args.args[0][-2], "")
 
     def test_last_years_files_are_removed(self):
