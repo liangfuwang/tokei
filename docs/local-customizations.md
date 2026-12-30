@@ -37,10 +37,10 @@ Swift 原生行为测试仅在 macOS 运行，Python 与源码守护仍在 Windo
 | Claude 桌面版额度按登录账号归卡：缓存 URL 的组织 ID 对照各配置目录 `.claude.json` 的 `oauthAccount.organizationUuid`；属于额外账号时并入该账号卡（与其 CLI 额度择新），主卡只用默认账号自己的 CLI 额度；App 判定主卡无额度时给采集器传 `{}`，采集器不再自扫桌面缓存 | `DataLoader.swift`：`claudeCacheOrganization`、`claudeDesktopOwner`、`mergeDesktopQuota`；`usage.30s.py`：`_claude_cache_organization`、`_claude_desktop_quota_is_primary`、`scan_claude_plan` | 只读 `.claude.json`，不碰钥匙串；只有组织 ID 恰好对上一个账号才归卡；认不出组织 ID、对不上任何账号或对上多个时一律不统计（2026-12-15 起，不再兜底算主卡） |
 | Claude 多账号卡不显示工具汇总的「本周期已花」；单账号保留上游周期费用行，额度曲线页仍可查看工具汇总 | `PanelView.swift` 的 `claudeBlock(showCycleSpend:)` | 上游周期费用尚未按账号拆分，不能把所有账号合计冒充单个账号账单 |
 | 首页卡片按当前范围 token 用量从大到小排序（只排序，不改卡片大小），额外账号卡也参与排序 | 上游 v1.0.47 起自带排序；本 fork 只改 `UsageCardOrdering.swift` 的 `tokens(for:)`：认得 `claude-<name>`，默认账号卡按 `primaryAccount` 排 | 上游改这个函数时保住这两处 |
-| Claude 账号显示名：设置里按配置目录自定义，默认账号和额外账号均支持，留空保留原名称；只存本机偏好，不同步、不写账号目录 | `ClaudeAccountDisplayNames.swift`、`PanelView.swift` 的 `settingsClaudeAccountNamesSection` 与卡片标题；偏好键 `claudeAccountDisplayNames` | 保留卡片 ID 和原始账号名，不能用显示名参与用量归属或额度匹配；个人显示名不能硬编码进仓库 |
+| Claude 账号显示名：「设置 → 卡片」里按配置目录自定义，默认账号和额外账号均支持，留空保留原名称；只存本机偏好，不同步、不写账号目录 | `ClaudeAccountDisplayNames.swift`、`PanelView.swift` 的 `settingsClaudeAccountNamesSection` 与卡片标题；偏好键 `claudeAccountDisplayNames` | 保留卡片 ID 和原始账号名，不能用显示名参与用量归属或额度匹配；个人显示名不能硬编码进仓库 |
 | Claude 账号卡片按账号隐藏：设置「Claude 账号显示名」里每个账号有「在面板显示」开关，关掉只隐藏该卡（含底部「暂无用量」一行） | `ClaudeAccountDisplayNames.swift` 的 `hiddenIDs`/`updatingHidden`、`PanelView.swift` 卡片 `visible`；偏好键 `claudeAccountHiddenCards` | 只改 visible，不改用量归属、总量和菜单栏额度；总开关 showClaude 仍控制全部 Claude 卡 |
 | 仪表盘：腾讯系人民币；有用量无价钱时显示「未计费」 | `DashboardView.swift`、`Design.swift` 的 `StatBar` | |
-| 本地版不安装官方包 | `Updater.swift`：`localBuildUpdateAvailable` | |
+| 本地版不安装官方包 | `Updater.swift`：`localBuildUpdateAvailable` | 手动查到新版只提示，在展示升级按钮和下载前拦截。离线验证见 `tests/test_update_interactions.py` |
 
 ## 历史账本限制
 

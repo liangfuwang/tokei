@@ -410,7 +410,12 @@ class SwiftCustomizationTests(SourceGuard):
     def test_extra_claude_accounts_get_their_own_cards(self):
         self.assertInSource("u.claude.primaryAccount", "PanelView.swift")
         self.assertInSource('ClaudeAccountDisplayNames.title(for: "claude-\\(name)"', "PanelView.swift")
-        self.assertInSource("settingsClaudeAccountNamesSection", "PanelView.swift")
+        pane = source("PanelView.swift").split("private var settingsPane:", 1)[1]
+        cards = pane.split("case .cards:", 1)[1].split("case .menu:", 1)[0]
+        self.assertIn("settingsClaudeAccountNamesSection", cards)
+        self.assertIn("settingsAgentsSection", cards)
+        self.assertInSource("fitTitle: true, canCopy: toolID != nil", "PanelView.swift")
+        self.assertInSource(".lineLimit(fitTitle ? 1 : nil)", "Design.swift")
         self.assertInSource("@AppStorage(ClaudeAccountDisplayNames.defaultsKey)", "PanelView.swift")
 
     def test_claude_account_cards_can_be_hidden(self):

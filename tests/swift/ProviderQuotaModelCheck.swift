@@ -18,11 +18,22 @@ struct ProviderQuotaModelCheck {
             let usage = try JSONDecoder().decode(Usage.self, from: data)
             try expect(!usage.cursor.available, "disabled Cursor should decode as unavailable")
             try expect(!usage.zed.available, "disabled Zed should decode as unavailable")
+            try expect(!usage.kiro.available, "older usage snapshots do not include Kiro")
             try expect(!usage.sub2api.available, "disabled Sub2API should decode as unavailable")
             try expect(!usage.zai.available, "disabled z.ai should decode as unavailable")
             print("provider quota usage decode passed")
             return
         }
+        let kiro = try JSONDecoder().decode(ProviderQuotaStat.self, from: Data("""
+        {"available":true,"plan":"Kiro Pro+",
+         "windows":[{"id":"kiro-month","title":"月剩余","used_pct":73.519,
+                     "remaining_label":"26.5%","detail":"529.62 Credits"}],
+         "details":[{"label":"重置日期","value":"2027-01-01"}]}
+        """.utf8))
+        try expect(kiro.windows.first?.remaining_label == "26.5%" && kiro.usage == nil,
+                   "Kiro fractional credit balance must stay separate from tokens")
+        try expect(kiro.details.first?.value == "2027-01-01" && kiro.windows.first?.reset == nil,
+                   "Kiro calendar dates have no invented reset time")
         let data = Data("""
         {
           "available": true,
@@ -87,6 +98,16 @@ struct ProviderQuotaModelCheck {
         """.utf8))
         try expect(grokBot.quota.usage_fetch?.gapLabel?.contains("226 / 287") == true,
                    "Grok Bot counts unique records in this fetch only")
+        let partialBill = try JSONDecoder().decode(GrokBotUsageFetch.self, from: Data("""
+            {"status":"partial","reported_events":638,"accepted_events":0,
+             "latest_day":"2026-12-26","billing_latest":"2026-12-26 09:18"}
+            """.utf8))
+        try expect(partialBill.billingLabel?.contains("2026-12-26 09:18") == true,
+                   "Latest billing entry has its own date, independent of the quota meter")
+        try expect(partialBill.gapLabel != nil && partialBill.gapLabel?.contains("0 / 638") == false,
+                   "An empty metered response does not count as 638 missing requests")
+        try expect(grokBot.quota.usage_fetch?.billingLabel == nil,
+                   "Old snapshots should not invent a billing record")
         try expect(grokBot.ranges.today.calls == 2, "Grok Bot response count")
         try expect(grokBot.ranges.today.tools == 1, "Grok Bot tool count")
         try expect(grokBot.quota.windows.first?.used_pct == 12.5, "Grok Bot quota")

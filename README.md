@@ -34,14 +34,15 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **Gemini / Antigravity CLI** | Token、思考量、成本、模型 |
 | **Grok Build 账号（原 Cursor）** | 账号 Token、请求、API 价成本和模型明细。统一订阅显示共享周额度，旧版按原套餐显示 |
 | **Zed** | Edit Predictions、订阅周期、账号与套餐 |
+| **Kiro** | 月度 Credits 已用量、剩余量、用量占比和重置日期，赠送余额单列。默认关闭 |
 | **Sub2API** | 日/周/月额度、限流窗口、余额、请求与 Token 摘要 |
 | **z.ai / GLM** | 近 30 天账号 Token、按模型统计、会话/周期/MCP 额度、BigModel CN 余额 |
 | **Grok Build CLI** | 本机 Token（输入/输出/缓存/推理）、会话、上下文、延迟和额度，可选实时查询 |
 | **Grok Bot** | 本地会话活动；授权后显示官方 Token、缓存、模型、成本与账号额度 |
 | **豆包工作（Doubao Work）** | 已缓存的 Agent 新建会话数、历史保留；连接豆包账号后可查询当前时段和 7 天额度、重置时间；尚无精确 Token 和速率 |
-| **Qoder Desktop** | Token、缓存、会话、调用次数、模型 |
+| **Qoder Desktop** | Token、缓存、会话、调用次数、模型、[可选的组织成员 IDE 实扣积分](docs/qoder-ide-credits.md) |
 | **QoderWork** | Token、调用次数、子 Agent、时长、上下文 |
-| **Qoder CLI** | 会话、调用、工具、活跃时长、估算 Token |
+| **Qoder CLI** | 会话、调用、工具、活跃时长、Credits，有精确 usage 时显示 Token |
 | **Qoder CN** | 国内版单独统计：会话、调用、活跃时长、Credits；有精确 usage 时显示 Token |
 | **Hermes** | Token、成本、缓存命中率、模型 |
 | **ZCode** | Token（输入/输出/缓存/推理）、成本、模型 |
@@ -57,8 +58,6 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **OpenCode** | Token、成本、缓存命中率、模型 |
 | **Qwen Code** | Token、思考量、成本、模型 |
 | **千问办公（QwenWork）** | 套餐与加购积分余额、团队共享资源包 |
-| **Qoder** | Token、调用次数、配额 |
-| **QoderWork** | Token、调用次数、配额 |
 | **Kimi Code** | CLI 和 Kimi 桌面端内置 Kimi Code 的 Token（输入/输出/缓存）、会话、模型、项目，另可读取 CLI 订阅额度 |
 | **Muse 桌面版**（macOS，默认关闭） | 主聊天的输入、输出、平均输出速度、首字延迟和本机历史统计 |
 | **Muse Code** | Token（输入/输出/缓存/推理）、成本、模型、项目 |
@@ -138,13 +137,14 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 - Codex 用量来自设备会话与已保存历史，账号累计可另行[按日期对账](CALCULATION.md#codex-账号对账)。默认离线，不会自动查询账号累计
 - Kimi 桌面端只提供本机的会话用量。额度查询使用 Kimi Code CLI 已有的登录态，只读有效的 `access_token`，不代为刷新，也不读取桌面端密钥。可用 `TOKEI_KIMI_LIVE_QUOTA=0` 关闭
 - Grok 实时额度默认关闭，可选择只读本地日志
-- Grok Bot 本地活动直接读取会话快照，快照不含 Token、模型和成本，Tokei 不按文本量估算。官方用量查询默认关闭；用户明确授权后，Tokei 临时解密 Grok Bot 当前登录态，只查询 `sand` 客户端的官方 Token、模型、成本和额度。登录 Token 只在内存中使用
+- Grok Bot 本地活动读取会话快照，不按文本量估算 Token。官方用量查询默认关闭。授权后只查询 `sand` 客户端的官方 Token、模型、成本和额度，登录 Token 只在内存中使用。额度和用量明细独立更新。明细不全时可[用官方账单离线核对并补录](CALCULATION.md#用官方账单核对-grok-bot-用量)，无需重新授权
 - Doubao Work 会话统计默认只读 IndexedDB。按 Agent 会话的创建时间统计“新建会话”，普通聊天不计入；仅覆盖客户端已缓存的会话。Tokei 缓存及账本仅保留哈希会话标识和时间信息，清理源缓存后已采集的统计仍保留；多设备同步按标识去重。可选的“豆包工作额度查询”默认关闭：主动连接并登录豆包官网后，Tokei 在自己的持久网站会话中每 5 分钟静默刷新当前账号额度，不导入其他应用的 Cookie 或登录凭据，失效时不自动打开登录窗口。额度只保存百分比和时间，不参与多设备相加；当前没有可核对的 Token、成本和生成耗时
 - 千问办公额度默认关闭；开启后仅调用官方桌面端的 `127.0.0.1` MCP，由已运行并登录的千问办公查询官方额度
 - Tokei 不读取或解密千问办公的 `auth-v2.dat`、浏览器 Cookie 或 `.status.json` 账号资料；仅用 `.status.json` 文件元数据使切换账号后的额度缓存失效，也不会自动启动千问办公
 - Grok Build 账号、Zed、Sub2API、z.ai 卡片默认关闭，开启后才查询额度。Sub2API 与 z.ai API Key 保存于 macOS Keychain，不写入 `config.json` 或额度缓存
 - MiniMax Code 的 Token 统计只读本机运行时库与日志，不联网；额度查询默认关闭，只有在「设置 → Provider 额度」填入 Token Plan Key 后才调用 MiniMax 官方 remains 接口（Key 存 macOS Keychain）。Tokei 不读取、不复用 MiniMax Code 的登录态
 - Grok Build 账号卡沿用桌面端的本地登录状态和原 Cursor 开关。Zed 以禁止交互的方式读取现有 Keychain 登录态，不会弹出授权框
+- Kiro 需先安装并登录 [Kiro CLI](https://kiro.dev/docs/getting-started/installation/)，在「设置 → 显示卡片」中开启。Tokei 每 10 分钟通过本机 CLI 查询 [`/usage`](https://kiro.dev/docs/reference/slash-commands/#usage)。CLI 自行使用登录状态访问 Kiro，Tokei 不读取登录密钥。只显示套餐 Credits，不计入 Token、成本或跨设备同步
 - Grok Build 与 z.ai 的账号级统计在 Dashboard 中单独展示。Grok Bot 本地快照没有 Token 字段，因此官方模型用量直接并入“模型用量”，额度仅在 Grok Bot 主卡片展示
 - 开启多设备同步后，Grok Bot 的官方 Token、模型、费用和额度汇总会进入同步快照；界面采用时间最新的一份账号数据，不会按设备重复相加
 - Grok Bot 额度按实时状态过期；已采集的 Token、模型和费用按日期长期保留，后续成功查询只更新对应日期，不会因授权或网络暂时失效而清空
@@ -187,44 +187,21 @@ Tokei 支持通过私有 Git 仓库在多台机器间同步用量数据。
 
 **Mac 端：** 打开设置 → 多设备同步 → 开启，选择一个 Git 仓库目录。
 
+建议使用独立私有仓库，直接设置唯一的 SSH 或 HTTPS `origin`。Mac 每轮同步都以所选目录配置的地址为准，拒绝额外的推送地址、改变目标的 Git URL 改写和 HTTP 跳转。Git 同步单独生成本地用量快照，不会为同步额外查询在线额度。
+
 如需合并 Antigravity 周用量，在使用同一账号的设备上分别开启「合并 Antigravity 周用量」，同步后切到「全部」。本机视图仍显示本机记录。使用脚本同步的设备可在现有配置中加入 `"sync_antigravity_weekly": true`。请仅使用私有仓库。关闭并再次同步可移除最新快照中的匹配数据，旧提交仍会保留。[合并规则与范围](CALCULATION.md)
 
-**远程 Linux 服务器：**
+**远程 Linux 服务器**
+
+在 Mac 设置的「多设备同步」里复制「远程 Linux」命令。命令会用本机应用内的 SHA-256 核对采集脚本，下载失败、发生重定向或内容不一致时停止安装。也可以从已核验的 Tokei 版本源码根目录运行以下命令，将地址换成自己的私有数据仓库。
 
 ```bash
-git clone <你的私有仓库> ~/.tokei/sync
-curl -fsSL https://dl.lanshuagent.com/tokei/usage.30s.py -o ~/.tokei/usage.30s.py
-echo '{"sync_dir":"~/.tokei/sync","device_id":"'$(hostname -s)'","auto_sync":true,"sync_interval":30}' > ~/.tokei/config.json
-cat > ~/.tokei/tokei-sync.sh <<'SH'
-#!/bin/bash
-set -euo pipefail
-exec 9>"$HOME/.tokei/sync.lock"
-flock -n 9 || exit 0
-cd "$HOME/.tokei/sync"
-python3 "$HOME/.tokei/usage.30s.py" --json >/dev/null
-device_file=$(find . -maxdepth 1 -type f -iname "$(hostname -s).json" -print -quit)
-[ -n "$device_file" ] || device_file="./$(hostname -s).json"
-for peer_file in ./*.json; do
-  [ "$peer_file" = "$device_file" ] && continue
-  git restore --staged --worktree -- "$peer_file" 2>/dev/null || true
-done
-git add -- "$device_file"
-git diff --cached --quiet || git commit -qm "chore(sync): update $(hostname -s) usage"
-for attempt in 1 2 3; do
-  git fetch -q origin main
-  if ! git rebase -q origin/main; then
-    git rebase --abort 2>/dev/null || true
-    exit 1
-  fi
-  git push -q origin HEAD:main && exit 0
-  sleep "$attempt"
-done
-exit 1
-SH
-chmod +x ~/.tokei/tokei-sync.sh
-# 每 30 分钟自动采集并同步，日志写入 ~/.tokei/sync.log
-(crontab -l 2>/dev/null | grep -v 'tokei-sync.sh'; echo '*/30 * * * * ~/.tokei/tokei-sync.sh >> ~/.tokei/sync.log 2>&1') | crontab -
+bash install.sh --repo git@github.com:OWNER/PRIVATE-REPO.git --name my-server
 ```
+
+仓库需要已有 `main` 分支。请通过 SSH Agent 或 Git 凭据管理器登录，地址中不要包含密钥。安装器默认每 30 分钟同步一次。同步前会核对收发地址，只提交本机快照。地址或采集脚本变更后，请核验新版本并重新运行安装器。
+
+快照包含设备名、用量、时间分布、模型和费用。新版会移除原始路径、项目名、会话标识和诊断错误，用稳定的摘要保留去重能力。旧提交可能仍含历史信息，请始终限制仓库访问权限。[配置及验证步骤](skills/tokei-setup.md)
 
 ## 数据来源
 
@@ -238,10 +215,11 @@ chmod +x ~/.tokei/tokei-sync.sh
 | Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/gemini-cli/conversations/*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` |
 | Grok Build 账号（原 Cursor） | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` 登录态和官方用量、额度接口（卡片默认关闭） |
 | Zed | `~/.config/zed/settings.json` + Zed Keychain 登录态 + Cloud API（卡片默认关闭） |
+| Kiro | 本机 Kiro CLI 的 `whoami` 退出状态和 `/usage` 月度明细。需要支持 `--v2` 的 CLI 版本。仅 IDE 登录不保证 CLI 已登录 |
 | Sub2API | macOS Keychain API Key + 自定义 Base URL 的 `/v1/usage`（卡片默认关闭） |
 | z.ai / GLM | macOS Keychain API Key + Global/BigModel CN quota / model-usage API（卡片默认关闭） |
 | Grok Build CLI | `${GROK_HOME:-~/.grok}/logs/unified.jsonl`（含真实 token + billing 额度）+ `sessions/*/*/{summary,signals}.json`；可选实时账单接口（设置里默认关闭） |
-| Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob`（本地活动）；可选 Sand 官方 usage-events / 额度接口（首次需授权 Grok Bot 钥匙串，设置里默认关闭） |
+| Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.{blob,kblob}`（本地活动），可选 Sand 官方明细与额度查询（默认关闭），支持离线导入 Grok Dashboard 账单 |
 | Doubao Work | macOS：`~/Library/Application Support/DoubaoWork/Default/IndexedDB/chrome_doubaowork-{chat,launcher}_0.indexeddb.leveldb`；Windows：自动发现 `%APPDATA%/DoubaoWork`、`%LOCALAPPDATA%/DoubaoWork` 及其 `User Data` / `Default` / `Profile *` 目录；可用 `TOKEI_DOUBAOWORK_DIR` 指定数据根目录、profile 或单个 LevelDB 目录 |
 | Hermes | `~/.hermes/state.db` + `~/.hermes/profiles/*/state.db` |
 | OpenClaw | `~/.openclaw/state/openclaw.sqlite` 动态发现 agent SQLite；`transcript_events` 正文兼容 `event_json` 与 `event_zstd`（Python 3.14+ 标准库或已安装的 zstandard 解码）两种存储；兼容旧版 `agents/*/sessions/*.jsonl` |
@@ -254,14 +232,12 @@ chmod +x ~/.tokei/tokei-sync.sh
 | OpenCode | `~/.local/share/opencode/opencode.db`，旧版回退 `storage/message/` |
 | Qwen Code | `~/.qwen/usage/token-usage-*.jsonl` + `~/.qwen/usage_record.jsonl` |
 | 千问办公（QwenWork） | `~/.qwenworkcn/mcp-adaptor.config` + `.status.json` 文件元数据 + 官方桌面端 `127.0.0.1` MCP（默认关闭；需客户端运行且已登录） |
-| Qoder | `~/.qodo-ai/sessions/*.jsonl` |
-| QoderWork | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` |
 | Kimi Code | 默认读取 `~/.kimi-code`、旧版 `~/.kimi` 和桌面应用数据目录下 `kimi-desktop/daimon-share/daimon/runtime/kimi-code/home` 的会话日志。额度由 CLI 登录态查询 `api.kimi.com/coding/v1/usages` |
 | Muse 桌面版 | 在「设置 → 显示卡片」打开 Muse。首次使用在 Muse 主聊天发送一次 `/usage on`，已开启可跳过。Tokei 从本机缓存自动统计 Token 和速度，历史保存在 `~/.tokei/muse_history.sqlite3`。无需辅助功能权限，关闭卡片即停止采集。 |
 | Muse Code | `${TOKEI_MUSE_DIR:-~/.local/share/muse}/sessions/*/*/*/session.jsonl` |
 | Command Code | `${TOKEI_CMDCODE_DIR:-~/.commandcode}/projects/*/*.jsonl` |
 | Reasonix | macOS 和 Linux 默认 `~/.reasonix/stats/YYYY-MM-DD.jsonl`，Windows 默认 `%APPDATA%/reasonix/stats/` |
-| TRAE Code CLI | `~/.trae/cli/{sessions,archived_sessions}/` 中的 `rollout-*.jsonl`，不含 TRAE IDE 和 SOLO |
+| TRAE Code CLI | `~/.trae/cli/{sessions,archived_sessions}/` 下的 `rollout-*.jsonl`，支持 `TRAECLI_HOME` 自定义目录，不含 TRAE IDE 和 SOLO |
 | Qoder Desktop | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` |
 | QoderWork | `~/Library/Application Support/QoderWork/data/agents.db` |
 | Qoder CLI | `~/.qoder/projects/**/*.jsonl` |
@@ -463,6 +439,8 @@ macOS 上打开「设置 → 显示卡片 → 自定义日志目录」，选 Pi�
 
 从[额度轨迹](https://github.com/cclank/tokei/pull/37)到[年度小票](https://github.com/cclank/tokei/pull/194)，谢谢每一位为 Tokei 写代码、试用新版本和反馈问题的朋友。
 
+准备提交 PR？请先看[贡献与安全审查指南](https://github.com/cclank/tokei/blob/main/AGENTS.md)，按改动类型选择验证项。
+
 <p align="center">
   <a href="https://tokei.lanshuagent.com/contributors/">
     <img src="site/contributors/tokei-2026.webp" width="620" alt="Tokei 2026 贡献者墙，收录 38 个 GitHub 账号，点击进入互动版">
@@ -493,7 +471,7 @@ Tokei is a **macOS menu bar app** that tracks usage, cost, and quotas across **2
 
 **Supported tools:** Claude Code, Codex CLI, Skydive (macOS), Gemini CLI / Antigravity, Grok Build account (formerly Cursor), Zed, Sub2API, z.ai / GLM, Grok Build CLI, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, DevEco Code, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse desktop (macOS, opt-in via `/usage on`), Muse Code, Command Code, Reasonix, TRAE Code CLI 2.0, QwenWork, Devin, MiniMax Code
 
-Meet [the contributors behind Tokei](https://tokei.lanshuagent.com/contributors/?lang=en).
+Meet [the contributors behind Tokei](https://tokei.lanshuagent.com/contributors/?lang=en). Before opening a PR, see the [contribution and security review guide](https://github.com/cclank/tokei/blob/main/AGENTS.md) (in Chinese).
 
 For full documentation, visit [tokei.lanshuagent.com](https://tokei.lanshuagent.com).
 
