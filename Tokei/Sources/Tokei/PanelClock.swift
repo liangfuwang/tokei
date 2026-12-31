@@ -2,7 +2,8 @@ import Foundation
 
 /// Display only. Always format the original instant in each zone separately.
 enum PanelClock: String, CaseIterable {
-    case dual, system, beijing, losAngeles
+    case system, beijing, losAngeles, dual
+    static let defaultMode: PanelClock = .system
     static let defaultsKey = "panelDisplayTimeZone"
 
     var title: String {
@@ -32,6 +33,10 @@ enum PanelClock: String, CaseIterable {
         return zone.abbreviation(for: date) ?? zone.identifier
     }
 
+    var caption: String {
+        self == .system ? label(NSTimeZone.default, Date()) : title
+    }
+
     private enum Precision { case day, minute, second }
 
     private func render(_ date: Date, precision: Precision, includeDay: Bool,
@@ -40,7 +45,7 @@ enum PanelClock: String, CaseIterable {
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = zone
             let c = calendar.dateComponents([.month, .day, .hour, .minute, .second], from: date)
-            var fields = [label(zone, date)]
+            var fields = self == .dual ? [label(zone, date)] : []
             if includeDay {
                 fields.append(String(format: "%02d-%02d", c.month!, c.day!))
             }
@@ -59,17 +64,22 @@ enum PanelClock: String, CaseIterable {
                       includeDay: true, separator: stacked ? "\n" : " / ")
     }
 
+    func resetLabel(_ epoch: Int) -> String {
+        self == .dual ? stamp(epoch, stacked: true) : "· " + stamp(epoch)
+    }
+
     func day(_ epoch: Int, stacked: Bool = false) -> String {
         render(Date(timeIntervalSince1970: TimeInterval(epoch)), precision: .day,
                includeDay: true, separator: stacked ? "\n" : " / ")
     }
 
-    /// Omit today's date only when it is the same day in both zones and on this Mac.
+    /// Single-zone header and sync clocks keep their original time-only format.
+    /// In dual mode the dates are shown whenever either city is on a different day.
     func clock(_ date: Date, seconds: Bool = false, stacked: Bool = false, now: Date = Date()) -> String {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = NSTimeZone.default
         let today = calendar.dateComponents([.year, .month, .day], from: now)
-        let needsDay = zones.contains { zone in
+        let needsDay = self == .dual && zones.contains { zone in
             calendar.timeZone = zone
             return calendar.dateComponents([.year, .month, .day], from: date) != today
         }

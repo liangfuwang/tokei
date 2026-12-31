@@ -409,9 +409,12 @@ class SwiftCustomizationTests(SourceGuard):
     # 以下为源码级守护：界面层不单独编译运行，只确认定制代码还在。
     def test_time_zone_picker_covers_sync_and_quota_without_changing_usage(self):
         panel = source("PanelView.swift")
-        self.assertIn("@AppStorage(PanelClock.defaultsKey) private var displayClock = PanelClock.dual", panel)
+        default = "@AppStorage(PanelClock.defaultsKey) private var displayClock = PanelClock.defaultMode"
+        self.assertEqual(panel.count(default), 2)
+        self.assertInSource(default, "QuotaHistoryView.swift")
+        self.assertIn("else if displayClock == .dual, x.hasQuotaData", panel)
         self.assertIn('Picker(L("显示时区"), selection: $displayClock)', panel)
-        self.assertIn("displayClock.stamp(reset, stacked: true)", panel)
+        self.assertIn("Text(displayClock.resetLabel(reset))", panel)
         self.assertIn("displayClock.clock(store.lastRefreshAt", panel)
         self.assertIn("displayClock.stamp(Int(p.lastSync.timeIntervalSince1970)", panel)
         self.assertIn("store.lastSyncAt.map", panel)

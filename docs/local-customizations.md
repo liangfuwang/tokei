@@ -40,7 +40,7 @@ Swift 原生行为测试仅在 macOS 运行，Python 与源码守护仍在 Windo
 | Claude 账号显示名：「设置 → 卡片」里按配置目录自定义，默认账号和额外账号均支持，留空保留原名称；只存本机偏好，不同步、不写账号目录 | `ClaudeAccountDisplayNames.swift`、`PanelView.swift` 的 `settingsClaudeAccountNamesSection` 与卡片标题；偏好键 `claudeAccountDisplayNames` | 保留卡片 ID 和原始账号名，不能用显示名参与用量归属或额度匹配；个人显示名不能硬编码进仓库 |
 | Claude 账号卡片按账号隐藏：设置「Claude 账号显示名」里每个账号有「在面板显示」开关，关掉只隐藏该卡（含底部「暂无用量」一行） | `ClaudeAccountDisplayNames.swift` 的 `hiddenIDs`/`updatingHidden`、`PanelView.swift` 卡片 `visible`；偏好键 `claudeAccountHiddenCards` | 只改 visible，不改用量归属、总量和菜单栏额度；总开关 showClaude 仍控制全部 Claude 卡 |
 | 仪表盘：腾讯系人民币；有用量无价钱时显示「未计费」 | `DashboardView.swift`、`Design.swift` 的 `StatBar` | |
-| 面板、同步与额度时区：默认同时显示洛杉矶和北京，另可跟随系统或固定到任一城市 | `PanelClock.swift`、`PanelView.swift`、`main.swift`，偏好键 `panelDisplayTimeZone` | 从同一个时间戳独立换算，跨日标明日期。只影响显示，不改变采集、账本日界、倒计时或同步数据 |
+| 面板、同步与额度时区：默认跟随系统，单行显示，不重复城市名。也可固定到北京或洛杉矶，双时区仅在手动选择后显示 | `PanelClock.swift`、`PanelView.swift`、`main.swift`，偏好键 `panelDisplayTimeZone` | 从同一个时间戳独立换算，双时区跨日标明日期。只影响显示，不改变采集、账本日界、倒计时或同步数据 |
 | 本地版不安装官方包 | `Updater.swift`：`localBuildUpdateAvailable` | 手动查到新版只提示，在展示升级按钮和下载前拦截。离线验证见 `tests/test_update_interactions.py` |
 
 ## 历史账本限制

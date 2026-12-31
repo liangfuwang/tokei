@@ -251,8 +251,14 @@ enum AntigravityAccountMonitor {
     ) -> AntigravityAccountDetailRow {
         let depleted = isDepleted(window)
         let resetPassed = hasReset(window, nowEpoch: nowEpoch)
+        func resetTime(_ reset: Int) -> String {
+            if clock == .dual || (isWeekly && depleted && !resetPassed) {
+                return clock.stamp(reset, stacked: true)
+            }
+            return isWeekly ? clock.day(reset) : clock.clock(Date(timeIntervalSince1970: TimeInterval(reset)))
+        }
         if resetPassed, let reset = window.reset {
-            let stamp = clock.stamp(reset, stacked: true)
+            let stamp = resetTime(reset)
             return AntigravityAccountDetailRow(
                 id: window.id,
                 title: window.title,
@@ -270,7 +276,7 @@ enum AntigravityAccountMonitor {
         }
         let pctLabel = "\(Int(remaining.rounded()))%"
         if let reset = window.reset {
-            let stamp = clock.stamp(reset, stacked: true)
+            let stamp = resetTime(reset)
             let value = isWeekly && depleted
                 ? "\(pctLabel) · \(stamp)"
                 : L("%@ · %@ 重置", pctLabel, stamp)

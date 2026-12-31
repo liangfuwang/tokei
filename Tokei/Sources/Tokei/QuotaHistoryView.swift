@@ -47,7 +47,7 @@ private struct QuotaHistoryFrame {
 }
 
 struct QuotaHistoryView: View {
-    @AppStorage(PanelClock.defaultsKey) private var displayClock = PanelClock.dual
+    @AppStorage(PanelClock.defaultsKey) private var displayClock = PanelClock.defaultMode
     private static let collapsedCycleLimit = 8
 
     @ObservedObject var history: QuotaHistoryStore

@@ -35,6 +35,11 @@ struct LocalCustomizationsCheck {
         func epoch(_ value: String) -> Int { Int(iso.date(from: value)!.timeIntervalSince1970) }
         let winter = epoch("2026-12-31T13:00:00Z")
         let rollover = epoch("2027-01-01T05:00:00Z")
+        let compact = PanelClock.defaultMode
+        expect(compact == .system && compact.caption == "洛杉矶", "default follows macOS")
+        expect(compact.stamp(winter, stacked: true) == "12-31 05:00", "compact reset, no city or newline")
+        expect(compact.resetLabel(winter) == "· 12-31 05:00", "original percentage separator")
+        expect(compact.day(rollover, stacked: true) == "12-31", "one billing date")
         let dual = PanelClock.dual
         expect(PanelClock.allCases.count == 4, "four display choices")
         expect(dual.stamp(winter) == "洛杉矶 12-31 05:00 / 北京 12-31 21:00", "winter reset")
@@ -43,6 +48,9 @@ struct LocalCustomizationsCheck {
         let read = iso.date(from: "2026-12-31T08:19:12Z")!
         expect(dual.clock(read, seconds: true, now: read) == "洛杉矶 00:19:12 / 北京 16:19:12", "panel refresh")
         let across = Date(timeIntervalSince1970: Double(rollover))
+        expect(compact.clock(across, seconds: true, now: across) == "21:00:00", "compact header")
+        expect(PanelClock.beijing.clock(across, now: across) == "13:00", "short sync clock")
+        expect(PanelClock.beijing.stamp(rollover) == "01-01 13:00", "Beijing rollover")
         expect(dual.clock(across, now: across) == dual.stamp(rollover), "sync date changes across zones")
         expect(PanelClock.losAngeles.stamp(epoch("2026-03-08T09:59:00Z")).hasSuffix("03-08 01:59"), "before DST")
         expect(PanelClock.losAngeles.stamp(epoch("2026-03-08T10:00:00Z")).hasSuffix("03-08 03:00"), "after DST")
@@ -50,7 +58,7 @@ struct LocalCustomizationsCheck {
         expect(PanelClock.system.stamp(winter) == PanelClock.losAngeles.stamp(winter), "follow LA")
         NSTimeZone.default = TimeZone(identifier: "Asia/Shanghai")!
         expect(PanelClock.system.stamp(winter) == PanelClock.beijing.stamp(winter), "follow Beijing")
-        expect(PanelClock.losAngeles.stamp(winter) == "洛杉矶 12-31 05:00", "fixed LA independent of system")
+        expect(PanelClock.losAngeles.stamp(winter) == "12-31 05:00", "fixed LA independent of system")
     }
 
     static func main() {
