@@ -25,7 +25,36 @@ struct LocalCustomizationsCheck {
         """
     }
 
+    static func checkDisplayClock() {
+        let oldZone = NSTimeZone.default
+        let oldLanguage = L10n.forcedLanguage
+        defer { NSTimeZone.default = oldZone; L10n.forcedLanguage = oldLanguage }
+        NSTimeZone.default = TimeZone(identifier: "America/Los_Angeles")!
+        L10n.forcedLanguage = .zh
+        let iso = ISO8601DateFormatter()
+        func epoch(_ value: String) -> Int { Int(iso.date(from: value)!.timeIntervalSince1970) }
+        let winter = epoch("2026-12-31T13:00:00Z")
+        let rollover = epoch("2027-01-01T05:00:00Z")
+        let dual = PanelClock.dual
+        expect(PanelClock.allCases.count == 4, "four display choices")
+        expect(dual.stamp(winter) == "洛杉矶 12-31 05:00 / 北京 12-31 21:00", "winter reset")
+        expect(dual.stamp(rollover, stacked: true) == "洛杉矶 12-31 21:00\n北京 01-01 13:00", "year boundary")
+        expect(dual.stamp(nil) == "?", "missing reset")
+        let read = iso.date(from: "2026-12-31T08:19:12Z")!
+        expect(dual.clock(read, seconds: true, now: read) == "洛杉矶 00:19:12 / 北京 16:19:12", "panel refresh")
+        let across = Date(timeIntervalSince1970: Double(rollover))
+        expect(dual.clock(across, now: across) == dual.stamp(rollover), "sync date changes across zones")
+        expect(PanelClock.losAngeles.stamp(epoch("2026-03-08T09:59:00Z")).hasSuffix("03-08 01:59"), "before DST")
+        expect(PanelClock.losAngeles.stamp(epoch("2026-03-08T10:00:00Z")).hasSuffix("03-08 03:00"), "after DST")
+        expect(dual.stamp(epoch("2026-07-01T12:00:00Z")) == "洛杉矶 07-01 05:00 / 北京 07-01 20:00", "summer clocks")
+        expect(PanelClock.system.stamp(winter) == PanelClock.losAngeles.stamp(winter), "follow LA")
+        NSTimeZone.default = TimeZone(identifier: "Asia/Shanghai")!
+        expect(PanelClock.system.stamp(winter) == PanelClock.beijing.stamp(winter), "follow Beijing")
+        expect(PanelClock.losAngeles.stamp(winter) == "洛杉矶 12-31 05:00", "fixed LA independent of system")
+    }
+
     static func main() {
+        checkDisplayClock()
         let json = """
         {"ranges": \(ranges(1000, sessions: 9)), "session_name": "x", "session_total": 0,
          "q5": 12, "q7": 30,

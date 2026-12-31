@@ -11,7 +11,9 @@ final class Store: ObservableObject {
     let antigravityUpdates = AntigravityRefreshState()
     @Published var localUsage: Usage?
     @Published var allDevicesUsage: Usage?
-    @Published var lastUpdated: String = L("加载中…")
+    @Published var updateStatus: String? = L("加载中…")
+    private(set) var lastRefreshAt = Date()
+    private(set) var lastSyncAt: Date?
     @Published var loadError: String?
     @Published var peers: [PeerDevice] = []
     @Published var syncing = false
@@ -98,7 +100,7 @@ final class Store: ObservableObject {
                     self.allDevicesUsage = local
                 }
                 self.applyDisplayMode()
-                self.lastUpdated = L("缓存数据 · 后台更新中")
+                self.updateStatus = L("缓存数据 · 后台更新中")
             }
         }
     }
@@ -152,16 +154,16 @@ final class Store: ObservableObject {
                 let willRetry = self.usage == nil && self.retryCount < 3
                 if willRetry {
                     self.retryCount += 1
-                    self.lastUpdated = L("加载中…(%@)", self.retryCount)
+                    self.updateStatus = L("加载中…(%@)", self.retryCount)
                     if !hadPendingRefresh {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.refresh() }
                     }
                 } else if self.usage == nil {
                     self.loadError = L("读取用量失败")
-                    self.lastUpdated = L("加载失败")
+                    self.updateStatus = L("加载失败")
                 } else {
                     self.loadError = nil
-                    self.lastUpdated = L("缓存数据 · 等待刷新")
+                    self.updateStatus = L("缓存数据 · 等待刷新")
                 }
                 (NSApp.delegate as? AppDelegate)?.updateStatusTitle()
                 if !willRetry { self.prewarmQuotaDetailIfReady() }
@@ -227,9 +229,8 @@ final class Store: ObservableObject {
         recordQuotaHistory(local, claudeQuotaSource: allDevices)
         applyDisplayMode(updateStatusTitle: false)
         checkAntigravityRecoveryNotifications()
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        lastUpdated = L("更新 %@", formatter.string(from: Date()))
+        lastRefreshAt = Date()
+        updateStatus = nil
         (NSApp.delegate as? AppDelegate)?.updateStatusTitle()
         if !refreshPending && !dashboardPrewarmStarted {
             dashboardPrewarmStarted = true
@@ -308,9 +309,8 @@ final class Store: ObservableObject {
             if result.succeeded {
                 self.syncSucceeded = true
                 self.syncFailStreak = 0
-                let formatter = DateFormatter()
-                formatter.dateFormat = "HH:mm"
-                self.syncStatus = L("已同步 %@", formatter.string(from: Date()))
+                self.lastSyncAt = Date()
+                self.syncStatus = ""
                 self.refresh()
             } else if result.code == .busy {
                 self.syncSucceeded = nil
@@ -945,7 +945,7 @@ enum Shot {
         MainActor.assumeIsolated {
             let store = Store(offline: isOffline)
             store.usage = usage
-            store.lastUpdated = L("预览")
+            store.updateStatus = L("预览")
             let category = isOffline && PanelView.initialMode == .settings
                 ? CommandLine.arguments.firstIndex(of: "--settings-tab").flatMap { i in
                     CommandLine.arguments.indices.contains(i + 1)

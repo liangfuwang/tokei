@@ -60,41 +60,6 @@ struct AntigravityAccountEvaluation: Identifiable, Equatable {
 }
 
 enum AntigravityAccountMonitor {
-    private static let formatterLock = NSLock()
-    private static let hourMinuteFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f
-    }()
-    private static let monthDaySlashFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MM/dd"
-        return f
-    }()
-    private static let monthDayTimeSlashFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MM/dd HH:mm"
-        return f
-    }()
-
-    static func hourMinute(_ epoch: Int) -> String {
-        formatterLock.lock()
-        defer { formatterLock.unlock() }
-        return hourMinuteFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
-    }
-
-    static func monthDaySlash(_ epoch: Int) -> String {
-        formatterLock.lock()
-        defer { formatterLock.unlock() }
-        return monthDaySlashFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
-    }
-
-    static func monthDayTimeSlash(_ epoch: Int) -> String {
-        formatterLock.lock()
-        defer { formatterLock.unlock() }
-        return monthDayTimeSlashFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
-    }
-
     static func shortPlanName(_ plan: String?) -> String? {
         guard let raw = plan?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
@@ -139,7 +104,7 @@ enum AntigravityAccountMonitor {
     /// 评估单个历史 Antigravity 账号在 `now` 时刻的恢复状态、胶囊文案及详情行。
     static func evaluate(
         _ snapshot: AntigravityAccountSnapshot,
-        now: Date = Date()
+        now: Date = Date(), clock: PanelClock = .system
     ) -> AntigravityAccountEvaluation {
         let nowEpoch = Int(now.timeIntervalSince1970)
         let geminiWeekly = snapshot.window(id: "antigravity-gemini-weekly")
@@ -229,7 +194,7 @@ enum AntigravityAccountMonitor {
                 return L("冷却中")
             case .weeklyExhausted(let resetAt):
                 if let resetAt {
-                    return L("周耗尽 · %@", monthDaySlash(resetAt))
+                    return L("周耗尽 · %@", clock.day(resetAt, stacked: true))
                 }
                 return L("周耗尽")
             }
@@ -245,11 +210,11 @@ enum AntigravityAccountMonitor {
                     tone: .muted
                 ))
             } else {
-                detailRows.append(detailRow(for: gemini5h, isWeekly: false, nowEpoch: nowEpoch))
+                detailRows.append(detailRow(for: gemini5h, isWeekly: false, nowEpoch: nowEpoch, clock: clock))
             }
         }
         if let geminiWeekly {
-            detailRows.append(detailRow(for: geminiWeekly, isWeekly: true, nowEpoch: nowEpoch))
+            detailRows.append(detailRow(for: geminiWeekly, isWeekly: true, nowEpoch: nowEpoch, clock: clock))
         }
         if let thirdParty5h, isDepleted(thirdParty5h) {
             if thirdPartyWeeklyBlocking {
@@ -260,14 +225,14 @@ enum AntigravityAccountMonitor {
                     tone: .muted
                 ))
             } else {
-                detailRows.append(detailRow(for: thirdParty5h, isWeekly: false, nowEpoch: nowEpoch))
+                detailRows.append(detailRow(for: thirdParty5h, isWeekly: false, nowEpoch: nowEpoch, clock: clock))
             }
         }
         if let thirdPartyWeekly, isDepleted(thirdPartyWeekly) {
-            detailRows.append(detailRow(for: thirdPartyWeekly, isWeekly: true, nowEpoch: nowEpoch))
+            detailRows.append(detailRow(for: thirdPartyWeekly, isWeekly: true, nowEpoch: nowEpoch, clock: clock))
         }
         if let argonWeekly, isDepleted(argonWeekly) {
-            detailRows.append(detailRow(for: argonWeekly, isWeekly: true, nowEpoch: nowEpoch))
+            detailRows.append(detailRow(for: argonWeekly, isWeekly: true, nowEpoch: nowEpoch, clock: clock))
         }
 
         return AntigravityAccountEvaluation(
@@ -282,12 +247,12 @@ enum AntigravityAccountMonitor {
     private static func detailRow(
         for window: ProviderQuotaWindow,
         isWeekly: Bool,
-        nowEpoch: Int
+        nowEpoch: Int, clock: PanelClock
     ) -> AntigravityAccountDetailRow {
         let depleted = isDepleted(window)
         let resetPassed = hasReset(window, nowEpoch: nowEpoch)
         if resetPassed, let reset = window.reset {
-            let stamp = isWeekly ? monthDaySlash(reset) : hourMinute(reset)
+            let stamp = clock.stamp(reset, stacked: true)
             return AntigravityAccountDetailRow(
                 id: window.id,
                 title: window.title,
@@ -305,12 +270,7 @@ enum AntigravityAccountMonitor {
         }
         let pctLabel = "\(Int(remaining.rounded()))%"
         if let reset = window.reset {
-            let stamp: String
-            if isWeekly {
-                stamp = depleted ? monthDayTimeSlash(reset) : monthDaySlash(reset)
-            } else {
-                stamp = hourMinute(reset)
-            }
+            let stamp = clock.stamp(reset, stacked: true)
             let value = isWeekly && depleted
                 ? "\(pctLabel) · \(stamp)"
                 : L("%@ · %@ 重置", pctLabel, stamp)
@@ -332,10 +292,10 @@ enum AntigravityAccountMonitor {
     /// 按「已恢复 → 可用 → 5h 冷却中（最快恢复升序）→ 周耗尽」排序。
     static func sorted(
         _ snapshots: [AntigravityAccountSnapshot],
-        now: Date = Date()
+        now: Date = Date(), clock: PanelClock = .system
     ) -> [AntigravityAccountEvaluation] {
         snapshots
-            .map { evaluate($0, now: now) }
+            .map { evaluate($0, now: now, clock: clock) }
             .sorted { lhs, rhs in
                 if lhs.status.priorityRank != rhs.status.priorityRank {
                     return lhs.status.priorityRank < rhs.status.priorityRank

@@ -29,6 +29,7 @@ private struct AntigravityRefreshView<Content: View>: View {
 private struct CycleSpendRow: View {
     let tool: String
     let reset: Int?
+    @AppStorage(PanelClock.defaultsKey) private var displayClock = PanelClock.dual
     @ObservedObject private var cycleDetail = QuotaDetailRepository.shared
 
     var body: some View {
@@ -40,12 +41,13 @@ private struct CycleSpendRow: View {
                     .foregroundStyle(Theme.tSecondary)
                     .lineLimit(1)
                     .fixedSize()
-                Text(L("自 %@", Fmt.day(cycle.start)))
+                Text(L("自 %@", displayClock.day(cycle.start, stacked: true)))
+                    .multilineTextAlignment(.trailing)
                     .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
                     .foregroundStyle(Theme.tTertiary)
-                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 Spacer(minLength: 4)
-                // 金额和 token 数不许折行，窄的时候让「自 xx-xx」去截断
+                // 金额和 token 数不折行。
                 Text("≈ \(cost)")
                     .font(.system(size: Theme.fontSize(12), weight: .semibold, design: .monospaced))
                     .foregroundStyle(Theme.tPrimary)
@@ -55,7 +57,7 @@ private struct CycleSpendRow: View {
                     .foregroundStyle(Theme.tTertiary)
                     .fixedSize()
             }
-            .help(Fmt.reset(cycle.start) + " → " + L("上次额度重置到现在，所有设备合计，按 API 价折算"))
+            .help(displayClock.stamp(cycle.start) + " → " + L("上次额度重置到现在，所有设备合计，按 API 价折算"))
         }
     }
 }
@@ -218,6 +220,7 @@ struct PanelView: View {
     /// 离屏截图（--expand-models）时把按模型列表全部展开，方便检查明细行。
     static var expandModelsForShot = false
     @State private var mode: PanelMode
+    @AppStorage(PanelClock.defaultsKey) private var displayClock = PanelClock.dual
     @State private var settingsCategory: SettingsCategory
     @State private var cardQuery = ""
     @StateObject private var projectTrail = ProjectTrailStore()
@@ -549,7 +552,7 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 13) {
             header
             if customDates, let usage = store.usage {
-                DateRangeUsageView(labels: ledgerLabels(for: usage), updated: store.lastUpdated) { customDates = false }
+                DateRangeUsageView(labels: ledgerLabels(for: usage), updated: updateLabel) { customDates = false }
             } else if mode == .quotaHistory {
                 QuotaHistoryView(history: store.quotaHistory, onLoad: store.loadQuotaDetail,
                                  measuring: measuring, antigravity: store.usage?.antigravity,
@@ -717,13 +720,25 @@ struct PanelView: View {
         .frame(minHeight: compact ? Theme.fontSize(30) : nil)
     }
 
+    private var updateLabel: String {
+        store.updateStatus ?? L("更新 %@", displayClock.clock(store.lastRefreshAt, seconds: true))
+    }
+
     private var updateStamp: some View {
-        Text(store.lastUpdated)
-            .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
-            .foregroundStyle(Theme.tTertiary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.75)
-            .help(store.lastUpdated)
+        ViewThatFits(in: .horizontal) {
+            Text(updateLabel).fixedSize()
+            if store.updateStatus == nil {
+                Text(displayClock.clock(store.lastRefreshAt, stacked: true))
+                    .multilineTextAlignment(compactControls ? .leading : .trailing)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.75)
+            } else {
+                Text(updateLabel).lineLimit(1).minimumScaleFactor(0.75)
+            }
+        }
+        .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+        .foregroundStyle(Theme.tTertiary)
+        .help(updateLabel)
     }
 
     var deviceScopePicker: some View {
@@ -1206,6 +1221,8 @@ struct PanelView: View {
                     help: resetPassed
                         ? L("窗口重置后本机又用过 Codex，旧读数不再准确；等下一条额度记录更新。")
                         : L("当前展示最近一次成功结果；登录态或网络恢复后会自动刷新。"))
+            } else if x.hasQuotaData, let updated = x.q_updated {
+                quotaUpdateStamp(updated)
             }
             if let cards = x.reset_cards, cards.count > 0 {
                 codexResetCardsRow(cards)
@@ -1314,6 +1331,19 @@ struct PanelView: View {
         }
     }
 
+    private func resetCardExpiry(_ epoch: Int) -> some View {
+        HStack(spacing: 5) {
+            Text(displayClock.stamp(epoch, stacked: true))
+                .multilineTextAlignment(.trailing)
+                .lineLimit(2)
+            Label(Fmt.remaining(epoch), systemImage: "hourglass")
+                .lineLimit(1)
+        }
+        .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+        .minimumScaleFactor(0.8)
+        .help(L("%@ · %@后", displayClock.stamp(epoch), Fmt.remaining(epoch)))
+    }
+
     @ViewBuilder
     func codexResetCardsRow(_ cards: CodexResetCards) -> some View {
         let expirations = cards.expires.sorted()
@@ -1334,12 +1364,8 @@ struct PanelView: View {
                     .foregroundStyle(Theme.tPrimary)
                 Spacer(minLength: 4)
                 if let nearest = expirations.first {
-                    // 按系统时区显示，再带上还剩多久；单行放不下时略缩小，不折行
-                    Text(L("%@ · %@后", Fmt.localTime(nearest), Fmt.remaining(nearest)))
-                        .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+                    resetCardExpiry(nearest)
                         .foregroundStyle(Theme.tTertiary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
                 }
                 Image(systemName: codexResetCardsOpen ? "chevron.down" : "chevron.right")
                     .font(.system(size: Theme.fontSize(8), weight: .bold))
@@ -1358,10 +1384,10 @@ struct PanelView: View {
                         .font(.system(size: Theme.fontSize(9.5), weight: .medium))
                         .foregroundStyle(Theme.tTertiary)
                     Spacer()
-                    Text(Fmt.localTimeZoneCaption())
+                    Text(displayClock.title)
                         .font(.system(size: Theme.fontSize(9), design: .monospaced))
                         .foregroundStyle(Theme.tTertiary)
-                        .lineLimit(1)
+                        .lineLimit(2)
                 }
                 ForEach(Array(expirations.enumerated()), id: \.offset) { index, expiry in
                     HStack(spacing: 7) {
@@ -1374,11 +1400,8 @@ struct PanelView: View {
                             .font(.system(size: Theme.fontSize(10.5), weight: .medium))
                             .foregroundStyle(Theme.tSecondary)
                         Spacer()
-                        Text(L("%@ · %@后", Fmt.localTime(expiry), Fmt.remaining(expiry)))
-                            .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+                        resetCardExpiry(expiry)
                             .foregroundStyle(Theme.tPrimary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
                     }
                 }
             }
@@ -1807,21 +1830,35 @@ struct PanelView: View {
                 updated: quota.updated,
                 help: L("当前展示最近一次成功结果；登录态或网络恢复后会自动刷新。"))
         } else if let updated = quota.updated {
-            HStack(spacing: 5) {
-                Image(systemName: "clock")
-                    .font(.system(size: Theme.fontSize(8.5)))
-                Text(L("额度更新于 %@", Fmt.reset(updated)))
-                    .font(.system(size: Theme.fontSize(9), design: .monospaced))
-                Spacer(minLength: 4)
-            }
-            .foregroundStyle(Theme.tTertiary)
+            quotaUpdateStamp(updated)
         }
+    }
+
+    private func quotaUpdateStamp(_ updated: Int?) -> some View {
+        let time = updated.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        return HStack(spacing: 5) {
+            Image(systemName: "clock")
+            ViewThatFits(in: .horizontal) {
+                Text(L("额度更新于 %@", time.map { displayClock.clock($0) } ?? L("更新时间未知")))
+                    .fixedSize()
+                HStack {
+                    Text(L("额度更新"))
+                    Spacer(minLength: 4)
+                    Text(time.map { displayClock.clock($0, stacked: true) } ?? L("更新时间未知"))
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+        .foregroundStyle(Theme.tTertiary)
     }
 
     @ViewBuilder
     func antigravityOtherAccountsSection(_ accounts: [AntigravityAccountSnapshot]) -> some View {
         let now = store.antigravityClockNow
-        let sorted = AntigravityAccountMonitor.sorted(accounts, now: now)
+        let sorted = AntigravityAccountMonitor.sorted(accounts, now: now, clock: displayClock)
         let readyCount = sorted.filter { $0.status.tone == .ready }.count
         let visibleItems = showAllAntigravityAccounts ? sorted : Array(sorted.prefix(2))
 
@@ -1986,6 +2023,7 @@ struct PanelView: View {
                                 .foregroundStyle(Theme.tSecondary)
                             Spacer(minLength: 6)
                             Text(row.value)
+                                .multilineTextAlignment(.trailing)
                                 .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
                                 .foregroundStyle(antigravityDetailColor(row.tone))
                         }
@@ -2061,12 +2099,12 @@ struct PanelView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "bell.fill")
                             .font(.system(size: Theme.fontSize(8)))
-                        Text(L("%@ 到点通知", AntigravityAccountMonitor.hourMinute(nextReset)))
+                        Text(L("%@ 到点通知", displayClock.stamp(nextReset)))
                             .font(.system(size: Theme.fontSize(9), design: .monospaced))
                     }
                     .foregroundStyle(Theme.tTertiary)
                 } else if let updated = evaluation.snapshot.updated {
-                    Text(L("上次记录 %@", AntigravityAccountMonitor.hourMinute(updated)))
+                    Text(L("上次记录 %@", displayClock.stamp(updated)))
                         .font(.system(size: Theme.fontSize(9), design: .monospaced))
                         .foregroundStyle(Theme.tTertiary)
                 }
@@ -2080,13 +2118,13 @@ struct PanelView: View {
                 .foregroundStyle(Theme.tTertiary)
             case .recovered, .available, .unknown:
                 if let updated = evaluation.snapshot.updated {
-                    Text(L("上次记录 %@", AntigravityAccountMonitor.hourMinute(updated)))
+                    Text(L("上次记录 %@", displayClock.stamp(updated)))
                         .font(.system(size: Theme.fontSize(9), design: .monospaced))
                         .foregroundStyle(Theme.tTertiary)
                 }
             }
         } else if let updated = evaluation.snapshot.updated {
-            Text(L("上次记录 %@", AntigravityAccountMonitor.hourMinute(updated)))
+            Text(L("上次记录 %@", displayClock.stamp(updated)))
                 .font(.system(size: Theme.fontSize(9), design: .monospaced))
                 .foregroundStyle(Theme.tTertiary)
         }
@@ -2104,7 +2142,7 @@ struct PanelView: View {
     func providerQuotaDetailValue(_ detail: ProviderQuotaDetail) -> String {
         // 采集器给的标签是中文原文（显示时才翻译），按原文认。
         if detail.label.contains("到期"), let epoch = Int(detail.value) { // l10n-ignore
-            return Fmt.reset(epoch)
+            return displayClock.stamp(epoch)
         }
         return L10n.data(detail.value)
     }
@@ -2129,7 +2167,7 @@ struct PanelView: View {
             if let total = stat.snapshot_total, let time = stat.snapshot_time {
                 HStack {
                     Text(L("Muse 累计"))
-                    Text(Fmt.reset(time)).monospacedDigit().foregroundStyle(Theme.tTertiary)
+                    Text(displayClock.stamp(time)).monospacedDigit().foregroundStyle(Theme.tTertiary)
                     Spacer()
                     Text(Fmt.human(total)).monospacedDigit().fontWeight(.semibold)
                 }
@@ -2245,7 +2283,9 @@ struct PanelView: View {
                             Spacer()
                             Text(L("已用 <1%"))
                             if let reset = window.reset {
-                                Text("· \(Fmt.reset(reset))")
+                                Text(displayClock.stamp(reset, stacked: true))
+                                    .multilineTextAlignment(.trailing)
+                                    .fixedSize(horizontal: true, vertical: true)
                                     .foregroundStyle(Theme.tTertiary)
                             }
                         }
@@ -2589,7 +2629,7 @@ struct PanelView: View {
 
     func grokQuotaStatus(_ stat: GrokStat) -> some View {
         let sourceLabel = grokQuotaSourceLabel(stat.source)
-        let updated = stat.q_updated.map { Fmt.reset($0) } ?? L("更新时间未知")
+        let updated = stat.q_updated.map { displayClock.stamp($0) } ?? L("更新时间未知")
         return HStack(spacing: 5) {
             Image(systemName: "clock")
                 .font(.system(size: Theme.fontSize(9)))
@@ -2816,7 +2856,7 @@ struct PanelView: View {
         HStack(spacing: 5) {
             Image(systemName: "calendar")
                 .font(.system(size: Theme.fontSize(8.5)))
-            Text("\(label) · \(Fmt.reset(epoch))")
+            Text("\(label) · \(displayClock.stamp(epoch))")
                 .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
             Spacer()
         }
@@ -2830,7 +2870,7 @@ struct PanelView: View {
         case "cache": sourceLabel = L("本地缓存")
         default: sourceLabel = L("额度数据")
         }
-        let updated = quota.updated.map { Fmt.reset($0) } ?? L("更新时间未知")
+        let updated = quota.updated.map { displayClock.stamp($0) } ?? L("更新时间未知")
         let lead = quota.stale ? L("缓存可能已过期") : sourceLabel
         return HStack(spacing: 5) {
             Image(systemName: quota.stale ? "exclamationmark.triangle.fill" : "clock")
@@ -2875,7 +2915,7 @@ struct PanelView: View {
                         let title = bill?.partial == true ? L("成员积分 · 部分") : L("成员积分")
                         let value = bill.map { $0.credits > 0 && $0.credits < 0.01
                             ? "<0.01" : Fmt.credits($0.credits) } ?? "—"
-                        let updated = billing.as_of.map { L("上次更新 %@", Fmt.reset($0)) } ?? L("更新时间未知")
+                        let updated = billing.as_of.map { L("上次更新 %@", displayClock.stamp($0)) } ?? L("更新时间未知")
                         items.append(.init("circle.hexagongrid.fill", title, value,
                             help: L("该成员所有设备的 IDE 实扣 Credits，不含 CLI。未结算或缺少账单时显示 —。") + "\n" + updated))
                     }
@@ -3271,7 +3311,7 @@ struct PanelView: View {
         warning: Bool = false
     ) -> some View {
         let statusTint = warning ? Color.orange : tint
-        let updatedLabel = updated.map { L("上次更新 %@", Fmt.reset($0)) } ?? L("尚无更新时间")
+        let updatedLabel = updated.map { L("上次更新 %@", displayClock.stamp($0)) } ?? L("尚无更新时间")
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: warning ? "exclamationmark.triangle.fill" : "info.circle.fill")
@@ -3839,7 +3879,9 @@ struct PanelView: View {
                                              : AnyShapeStyle(dimmed ? Theme.tTertiary : Theme.tPrimary))
                     // 无重置时间时不显示「· ?」，避免分产品行误导。
                     if let reset {
-                        Text("· \(Fmt.reset(reset))")
+                        Text(displayClock.stamp(reset, stacked: true))
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: true, vertical: true)
                             .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
                             .foregroundStyle(Theme.tTertiary)
                     }
@@ -3852,7 +3894,7 @@ struct PanelView: View {
         }
         .opacity(dimmed ? 0.65 : 1)
         .help(resetSinceReading
-              ? L("窗口已在 %@ 重置，还没读到新窗口的额度", Fmt.reset(reset))
+              ? L("窗口已在 %@ 重置，还没读到新窗口的额度", displayClock.stamp(reset))
               : stale ? L("上次读到的额度，尚未刷新")
                       : (reset != nil ? L("%@ 后重置", Fmt.countdown(reset)) : ""))
     }
@@ -3864,15 +3906,8 @@ struct PanelView: View {
             (stat.q7 != nil && stat.q7_stale != true) ||
             (stat.qf != nil && stat.qf_stale != true)
         if hasFreshQuota {
-            HStack(spacing: 5) {
-                Image(systemName: "clock")
-                    .font(.system(size: Theme.fontSize(9)))
-                Text(L("额度更新") + " · " + (stat.q_updated.map { Fmt.reset($0) } ?? L("更新时间未知")))
-                    .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
-                Spacer()
-            }
-            .foregroundStyle(Theme.tTertiary)
-            .help(L("来自 Claude Code CLI 或 Desktop"))
+            quotaUpdateStamp(stat.q_updated)
+                .help(L("来自 Claude Code CLI 或 Desktop"))
         } else {
             staleQuotaFootnote(
                 updated: stat.q_updated,
@@ -3886,7 +3921,7 @@ struct PanelView: View {
         HStack(spacing: 5) {
             Image(systemName: "clock.arrow.circlepath")
                 .font(.system(size: Theme.fontSize(9)))
-            Text(L("上次读到 · %@", updated.map { Fmt.reset($0) } ?? L("更新时间未知")))
+            Text(L("上次读到 · %@", updated.map { displayClock.stamp($0) } ?? L("更新时间未知")))
                 .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
             Spacer()
         }
@@ -3923,7 +3958,7 @@ struct PanelView: View {
             usage: usage,
             range: sel,
             visibility: toolVisibility,
-            updated: store.lastUpdated
+            updated: updateLabel
         )
         guard ok else { return }
         copiedToolID = nil
@@ -3941,7 +3976,7 @@ struct PanelView: View {
                 forToolID: id, usage: usage, range: targetRange, visibility: toolVisibility
               ) else { return }
         let ok = UsageShareImage.copyToPasteboard(
-            line: line, range: targetRange, updated: store.lastUpdated
+            line: line, range: targetRange, updated: updateLabel
         )
         guard ok else { return }
         copyFeedback = false
@@ -4199,6 +4234,21 @@ struct PanelView: View {
                 .pickerStyle(.menu)
                 .controlSize(.mini)
                 .frame(width: settingsMenuPickerWidth)
+            }
+            settingsStackedValue(L("显示时区")) {
+                Picker(L("显示时区"), selection: $displayClock) {
+                    ForEach(PanelClock.allCases, id: \.self) { zone in
+                        Text(zone.title).tag(zone)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.mini)
+                .frame(width: settingsMenuPickerWidth)
+                Text(L("仅影响面板更新、同步和额度时间。用量仍按系统时区统计。"))
+                    .font(.system(size: Theme.fontSize(9)))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             settingsStackedValue(L("字体大小")) {
                 Picker(L("字体大小"), selection: $panelFontSize) {
@@ -5379,13 +5429,16 @@ struct PanelView: View {
                     .foregroundStyle(Theme.tTertiary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if !store.syncStatus.isEmpty {
+                let syncLabel = store.syncSucceeded == true
+                    ? store.lastSyncAt.map { L("已同步 %@", displayClock.clock($0)) } ?? store.syncStatus
+                    : store.syncStatus
+                if !syncLabel.isEmpty {
                     HStack(spacing: 4) {
                         Spacer()
                         Image(systemName: store.syncSucceeded == false
                               ? "exclamationmark.circle.fill"
                               : (store.syncSucceeded == true ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath"))
-                        Text(store.syncStatus)
+                        Text(syncLabel)
                     }
                     .font(.system(size: Theme.fontSize(8.5), weight: .medium))
                     .foregroundStyle(store.syncSucceeded == false ? Theme.claude : Theme.hermes)
@@ -5478,7 +5531,8 @@ struct PanelView: View {
                         Text(p.deviceId)
                             .font(.system(size: Theme.fontSize(10), weight: .medium)).foregroundStyle(Theme.tPrimary)
                         Spacer()
-                        Text(Fmt.reset(Int(p.lastSync.timeIntervalSince1970)))
+                        Text(displayClock.stamp(Int(p.lastSync.timeIntervalSince1970), stacked: true))
+                            .multilineTextAlignment(.trailing)
                             .font(.system(size: Theme.fontSize(9), design: .monospaced)).foregroundStyle(Theme.tTertiary)
                     }
                 }

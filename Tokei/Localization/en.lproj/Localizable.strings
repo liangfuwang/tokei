@@ -1191,3 +1191,8 @@
 "隐私" = "Privacy";
 "维护" = "Tools";
 "已选择额度来源，暂时没有可显示的读数。" = "Sources selected. No quota readings are available yet.";
+"显示时区" = "Display time zone";
+"洛杉矶 + 北京" = "Los Angeles + Beijing";
+"洛杉矶" = "LA";
+"北京" = "Beijing";
+"仅影响面板更新、同步和额度时间。用量仍按系统时区统计。" = "Applies to panel updates, sync and quota times. Usage is still grouped by system time.";

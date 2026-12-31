@@ -47,6 +47,7 @@ private struct QuotaHistoryFrame {
 }
 
 struct QuotaHistoryView: View {
+    @AppStorage(PanelClock.defaultsKey) private var displayClock = PanelClock.dual
     private static let collapsedCycleLimit = 8
 
     @ObservedObject var history: QuotaHistoryStore
@@ -214,7 +215,7 @@ struct QuotaHistoryView: View {
                 Text(event.isFullRecovery ? L("最近回满") : L("最近回升"))
                     .font(.system(size: Theme.fontSize(10.5), weight: .semibold))
                     .foregroundStyle(Theme.tPrimary)
-                Text("\(Self.eventTimeFormatter.string(from: event.timestamp)) · \(L(event.window)) · \(String(format: "%.0f%% → %.0f%%", event.previousRemaining, event.remaining))")
+                Text("\(displayClock.stamp(Int(event.timestamp.timeIntervalSince1970))) · \(L(event.window)) · \(String(format: "%.0f%% → %.0f%%", event.previousRemaining, event.remaining))")
                     .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
                     .foregroundStyle(Theme.tSecondary)
             }
@@ -486,7 +487,7 @@ struct QuotaHistoryView: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else if cycle.usage_scope == "local" {
                 Text(cycle.inferred_refill == true
-                     ? L("额度提前回升，约从 %@ 起算本机用量。额度为账号级读数。", Fmt.reset(cycle.start))
+                     ? L("额度提前回升，约从 %@ 起算本机用量。额度为账号级读数。", displayClock.stamp(cycle.start))
                      : L("Antigravity 的 Token 和成本来自本机会话，额度为账号级读数。"))
                     .font(.system(size: Theme.fontSize(9)))
                     .foregroundStyle(Theme.tTertiary)
@@ -509,7 +510,7 @@ struct QuotaHistoryView: View {
             }
             .frame(height: 7)
             if let cachedAt {
-                Text(L("上次读到 · %@", Fmt.reset(cachedAt)))
+                Text(L("上次读到 · %@", displayClock.stamp(cachedAt)))
                     .font(.system(size: Theme.fontSize(9), design: .monospaced))
                     .foregroundStyle(Theme.tTertiary)
                     .fixedSize()

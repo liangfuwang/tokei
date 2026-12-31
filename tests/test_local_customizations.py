@@ -398,7 +398,7 @@ class SwiftCustomizationTests(SourceGuard):
             binary = Path(tmp) / "local-customizations-check"
             build = subprocess.run(
                 ["swiftc", "-parse-as-library", str(SRC / "Model.swift"), str(SRC / "L10n.swift"),
-                 str(SRC / "ClaudeAccountDisplayNames.swift"),
+                 str(SRC / "ClaudeAccountDisplayNames.swift"), str(SRC / "PanelClock.swift"),
                  str(ROOT / "tests/swift/LocalCustomizationsCheck.swift"), "-o", str(binary)],
                 capture_output=True, text=True, cwd=ROOT)
             self.assertEqual(build.returncode, 0, build.stderr)
@@ -407,6 +407,17 @@ class SwiftCustomizationTests(SourceGuard):
             self.assertIn("local customization checks passed", run.stdout)
 
     # 以下为源码级守护：界面层不单独编译运行，只确认定制代码还在。
+    def test_time_zone_picker_covers_sync_and_quota_without_changing_usage(self):
+        panel = source("PanelView.swift")
+        self.assertIn("@AppStorage(PanelClock.defaultsKey) private var displayClock = PanelClock.dual", panel)
+        self.assertIn('Picker(L("显示时区"), selection: $displayClock)', panel)
+        self.assertIn("displayClock.stamp(reset, stacked: true)", panel)
+        self.assertIn("displayClock.clock(store.lastRefreshAt", panel)
+        self.assertIn("displayClock.stamp(Int(p.lastSync.timeIntervalSince1970)", panel)
+        self.assertIn("store.lastSyncAt.map", panel)
+        self.assertIn("quotaUpdateStamp(updated)", panel)
+        self.assertNotIn("panelDisplayTimeZone", (ROOT / "usage.30s.py").read_text())
+
     def test_extra_claude_accounts_get_their_own_cards(self):
         self.assertInSource("u.claude.primaryAccount", "PanelView.swift")
         self.assertInSource('ClaudeAccountDisplayNames.title(for: "claude-\\(name)"', "PanelView.swift")

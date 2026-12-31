@@ -385,6 +385,7 @@ class AntigravityMultiAccountTests(unittest.TestCase):
                     str(src / "Design.swift"),
                     str(src / "ProviderAccountLabel.swift"),
                     str(src / "SitReminder.swift"),
+                    str(src / "PanelClock.swift"),
                     str(src / "AntigravityAccountMonitor.swift"),
                     str(ROOT / "tests" / "swift" / "AntigravityAccountMonitorCheck.swift"),
                     "-o",
